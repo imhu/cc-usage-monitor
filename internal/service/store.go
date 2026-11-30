@@ -194,29 +194,40 @@ type Store struct {
 	panelLiveCancel context.CancelFunc
 
 	// Antigravity state
-	agIndex                 *core.AGTranscriptIndex
-	agIndexDir              string
-	agSyncer                *AGSilentSyncer
-	agLocal                 core.AGLocalUsageReport
-	agOfficial              core.AGOfficialQuotaReport
-	agExecution             core.AGExecutionState
-	agBridge                core.AGBridgeStatus
-	agCLIPath               string
-	agProcs                 []platform.ClaudeTask
-	agRefreshing            bool
-	agSyncing               bool
-	agAuthRequired          bool
-	agFeedback              string
-	agLastAutoSync          time.Time
-	agLastSeenTokens        int64
-	agLastAlertKey          string
-	agWatchCancel           context.CancelFunc
-	agActiveEmail           string
-	agLocalFiltered         bool
-	agLastCredScope         string
-	agCredScopeInit         bool
-	agCredSwitchAt          time.Time
-	agCredScopePathOverride string
+	agIndex                   *core.AGTranscriptIndex
+	agIndexDir                string
+	agLedger                  *core.AGUsageLedger
+	agQuotaEstimator          *core.AGQuotaEstimator
+	agSafetyAudit             *core.AGSafetyAuditMonitor
+	agSafetyAuditDir          string
+	agSyncer                  *AGSilentSyncer
+	agLocal                   core.AGLocalUsageReport
+	agOfficial                core.AGOfficialQuotaReport
+	agExecution               core.AGExecutionState
+	agBridge                  core.AGBridgeStatus
+	agCLIPath                 string
+	agProcs                   []platform.ClaudeTask
+	agRunningAgents           core.AGRunningAgentSummary
+	agSafetyReport            core.AGSafetyAuditReport
+	agWeeklyEstimate          *core.AGQuotaCapacityEstimate
+	agRefreshing              bool
+	agSyncing                 bool
+	agAuthRequired            bool
+	agFeedback                string
+	agLastAutoSync            time.Time
+	agLastSeenTokens          int64
+	agLastAlertKey            string
+	agWatchCancel             context.CancelFunc
+	agActiveEmail             string
+	agLocalFiltered           bool
+	agLastCredScope           string
+	agCredScopeInit           bool
+	agCredSwitchAt            time.Time
+	agCredScopePathOverride   string
+	agConsecutiveAuthRequired int
+	agTransientRetryAttempt   int
+	agWakeGraceUntil          time.Time
+	agRetryTimer              *time.Timer
 
 	// App updater state
 	updateStatus      UpdateStatusKind
@@ -406,6 +417,9 @@ func (s *Store) Start() {
 
 	// 7. Background GitHub Release update check (ETag-cached, every 6h)
 	go s.startUpdateScheduler()
+
+	// 8. System wake listener to pause & cleanly resync after Windows sleep/resume
+	platform.StartPowerWakeWatcher(s.ctx, s.OnSystemWake)
 }
 
 func (s *Store) Stop() {
@@ -426,9 +440,21 @@ func (s *Store) Stop() {
 		s.updateCancel()
 		s.updateCancel = nil
 	}
+	if s.agRetryTimer != nil {
+		s.agRetryTimer.Stop()
+		s.agRetryTimer = nil
+	}
+	agIdx := s.agIndex
+	agAudit := s.agSafetyAudit
 	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
+	}
+	if agIdx != nil {
+		agIdx.FlushLedger()
+	}
+	if agAudit != nil {
+		agAudit.Flush(time.Now())
 	}
 	s.mu.Lock()
 	if s.index != nil && s.index.Dirty {

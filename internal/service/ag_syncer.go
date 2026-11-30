@@ -81,6 +81,7 @@ func (s *AGSilentSyncer) Sync(ctx context.Context, agyPath, snapshotPath string,
 	defer os.RemoveAll(tempDir)
 
 	probePath := filepath.Join(tempDir, "probe.json")
+	probeLogPath := filepath.Join(tempDir, "probe.log")
 	probeScriptPath := filepath.Join(tempDir, "probe.cmd")
 	installer := core.AGBridgeInstaller{CaptureExePath: exePath}
 	if err := installer.WriteCaptureScript(probeScriptPath, probePath, ""); err != nil {
@@ -99,7 +100,7 @@ func (s *AGSilentSyncer) Sync(ctx context.Context, agyPath, snapshotPath string,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	proc, err := platform.StartConPTYCommand(runCtx, agyPath, []string{"--settings", settingsPath}, tempDir)
+	proc, err := platform.StartConPTYCommand(runCtx, agyPath, []string{"--settings", settingsPath, "--log-file", probeLogPath}, tempDir)
 	if err != nil {
 		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: fmt.Sprintf("启动 agy 失败：%v", err)}
 	}
@@ -119,7 +120,7 @@ func (s *AGSilentSyncer) Sync(ctx context.Context, agyPath, snapshotPath string,
 			if parsed.AgentState == "authenticating" && len(parsed.Quota) == 0 && strings.TrimSpace(parsed.Email) == "" {
 				if firstAuthAt.IsZero() {
 					firstAuthAt = time.Now()
-				} else if time.Since(firstAuthAt) >= 5*time.Second {
+				} else if time.Since(firstAuthAt) >= 7500*time.Millisecond {
 					sawAuthRequired = true
 					break
 				}
@@ -132,7 +133,7 @@ func (s *AGSilentSyncer) Sync(ctx context.Context, agyPath, snapshotPath string,
 				}
 				if firstQuotaAt.IsZero() {
 					firstQuotaAt = time.Now()
-				} else if time.Since(firstQuotaAt) >= 2500*time.Millisecond {
+				} else if time.Since(firstQuotaAt) >= 1200*time.Millisecond {
 					break
 				}
 			}
@@ -146,23 +147,77 @@ func (s *AGSilentSyncer) Sync(ctx context.Context, agyPath, snapshotPath string,
 		}
 	}
 
+	// Stop child cleanly before reading probe.log so agy flushes its final log lines.
 	proc.Close()
 
-	if sawAuthRequired {
-		return AGSyncResult{Kind: AGSyncAuthRequired}
-	}
-	if latest == nil || len(latest.Quota) == 0 {
-		if latest == nil {
-			return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "超时未收到 agy CLI 状态回报，请确认 agy CLI 可正常运行"}
+	if latest != nil && len(latest.Quota) > 0 {
+		merged, err := saveMergedAGSnapshot(latest, snapshotPath)
+		if err != nil {
+			return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: err.Error()}
 		}
-		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: fmt.Sprintf("已连接 agy CLI（状态：%s），但超时未获取到官方额度", latest.AgentState)}
+		return AGSyncResult{Kind: AGSyncSynced, Snapshot: &merged}
 	}
 
-	merged, err := saveMergedAGSnapshot(latest, snapshotPath)
-	if err != nil {
-		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: err.Error()}
+	probeLogBytes, _ := os.ReadFile(probeLogPath)
+	return ClassifyAGAuthProbeFailure(string(probeLogBytes), sawAuthRequired)
+}
+
+// ClassifyAGAuthProbeFailure distinguishes genuine sign-out/revocation from transient
+// network/proxy errors during OAuth refresh by inspecting the short-lived probe log.
+func ClassifyAGAuthProbeFailure(logText string, sawAuthTimeout bool) AGSyncResult {
+	lower := strings.ToLower(logText)
+
+	hasDefinitiveRevocation := strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "token has been expired or revoked") ||
+		strings.Contains(lower, "refresh token revoked") ||
+		strings.Contains(lower, "keyringauth: no token") ||
+		strings.Contains(lower, "secret not found in keyring")
+	if hasDefinitiveRevocation && !strings.Contains(lower, "oauth: authenticated successfully") {
+		return AGSyncResult{Kind: AGSyncAuthRequired}
 	}
-	return AGSyncResult{Kind: AGSyncSynced, Snapshot: &merged}
+
+	hasNetworkError := strings.Contains(lower, "token refresh failed due to network error") ||
+		strings.Contains(lower, "token validation failed due to network error") ||
+		(strings.Contains(lower, "oauth2.googleapis.com/token") && (strings.Contains(lower, "eof") ||
+			strings.Contains(lower, "timeout") ||
+			strings.Contains(lower, "connection refused") ||
+			strings.Contains(lower, "no such host") ||
+			strings.Contains(lower, "network is unreachable") ||
+			strings.Contains(lower, "tls") ||
+			strings.Contains(lower, "connection reset")))
+	if hasNetworkError {
+		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "网络或代理波动导致 OAuth 校验暂时失败，稍后将自动重试"}
+	}
+
+	if strings.Contains(lower, "oauth: authenticated successfully") {
+		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "已通过登录校验，但拉取官方额度超时，稍后将自动重试"}
+	}
+	if strings.Contains(lower, "keyringauth: loaded token") {
+		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "后台登录态校验超时（本地凭证仍在），稍后将自动重试"}
+	}
+
+	if sawAuthTimeout {
+		return AGSyncResult{Kind: AGSyncAuthRequired}
+	}
+	return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "超时未获取到官方额度，稍后将自动重试"}
+}
+
+// SweepStaleAGProbeTempDirs cleans leftover ag-silent-sync-* temp directories older than 1 hour.
+func SweepStaleAGProbeTempDirs() {
+	tmpRoot := os.TempDir()
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "ag-silent-sync-") {
+			continue
+		}
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(tmpRoot, ent.Name()))
+		}
+	}
 }
 
 func buildAGProbeSettings(userSettingsPath, probeScriptPath string) ([]byte, error) {

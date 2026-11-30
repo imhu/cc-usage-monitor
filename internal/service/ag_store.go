@@ -22,6 +22,9 @@ type AGViewState struct {
 	BridgeStatus         core.AGBridgeStatus
 	CLIBinaryPath        string
 	Processes            []platform.ClaudeTask
+	RunningAgents        core.AGRunningAgentSummary
+	SafetyAudit          core.AGSafetyAuditReport
+	WeeklyQuotaEstimate  *core.AGQuotaCapacityEstimate
 	IsRefreshing         bool
 	IsSyncing            bool
 	AuthRequired         bool
@@ -40,9 +43,37 @@ func (s *Store) ensureAGLocked() {
 	if s.agSyncer == nil {
 		s.agSyncer = NewAGSilentSyncer()
 	}
+	if s.agLedger == nil {
+		ledgerPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			ledgerPath = filepath.Join(s.dataDir, "usage-monitor-ledger-v1.json")
+		}
+		s.agLedger = core.NewAGUsageLedger(ledgerPath)
+	}
+	if s.agQuotaEstimator == nil {
+		calPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			calPath = filepath.Join(s.dataDir, "usage-monitor-quota-calibration-v1.json")
+		}
+		s.agQuotaEstimator = core.NewAGQuotaEstimator(calPath)
+	}
+	cliLogDir := platform.AGCLILogDir(s.prefs.AGCLIConfigDir)
+	if s.agSafetyAudit == nil || !strings.EqualFold(s.agSafetyAuditDir, cliLogDir) {
+		auditLedgerPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			auditLedgerPath = filepath.Join(s.dataDir, "usage-monitor-safety-audit-v1.json")
+		}
+		s.agSafetyAudit = core.NewAGSafetyAuditMonitor(
+			platform.AGDesktopLanguageServerLogPath(),
+			cliLogDir,
+			auditLedgerPath,
+		)
+		s.agSafetyAuditDir = cliLogDir
+	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	if s.agIndex == nil {
 		s.agIndex = core.NewAGTranscriptIndex(brainDir)
+		s.agIndex.SetLedger(s.agLedger)
 		s.agIndexDir = brainDir
 	} else if !strings.EqualFold(s.agIndexDir, brainDir) {
 		s.agIndex.SetBrainDir(brainDir)
@@ -68,6 +99,11 @@ func (s *Store) agViewStateLocked() AGViewState {
 	copy(procs, s.agProcs)
 
 	savedCost, savedToks := s.agSavedFullWeekLocked()
+	var weeklyEst *core.AGQuotaCapacityEstimate
+	if s.agWeeklyEstimate != nil {
+		cp := *s.agWeeklyEstimate
+		weeklyEst = &cp
+	}
 
 	return AGViewState{
 		LocalReport:          s.agLocal,
@@ -76,6 +112,9 @@ func (s *Store) agViewStateLocked() AGViewState {
 		BridgeStatus:         s.agBridge,
 		CLIBinaryPath:        s.agCLIPath,
 		Processes:            procs,
+		RunningAgents:        s.agRunningAgents,
+		SafetyAudit:          s.agSafetyReport,
+		WeeklyQuotaEstimate:  weeklyEst,
 		IsRefreshing:         s.agRefreshing,
 		IsSyncing:            s.agSyncing,
 		AuthRequired:         s.agAuthRequired,
@@ -134,6 +173,7 @@ func readAGCredScope(path string) string {
 }
 
 func (s *Store) startAG() {
+	SweepStaleAGProbeTempDirs()
 	s.RefreshAntigravity(false)
 	s.mu.RLock()
 	enabled := s.prefs.AGOfficialEnabled
@@ -278,16 +318,20 @@ func (s *Store) applyAGAccountStateLocked(official core.AGOfficialQuotaReport, n
 	return email, switched
 }
 
-func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, snapPath string, billingDay int) (
+func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, estimator *core.AGQuotaEstimator, snapPath string, billingDay int) (
 	official core.AGOfficialQuotaReport,
 	local core.AGLocalUsageReport,
 	execState core.AGExecutionState,
+	weeklyEst *core.AGQuotaCapacityEstimate,
 	activeEmail string,
 	filtered bool,
 ) {
 	snap := core.LoadAGSnapshot(snapPath)
 	official = core.EvaluateAGQuota(snap, now)
-	var weeklyReset *time.Time
+	var fiveHourReset, weeklyReset *time.Time
+	if official.PrimaryFiveHour != nil {
+		fiveHourReset = official.PrimaryFiveHour.ResetTime
+	}
 	if official.PrimaryWeekly != nil {
 		weeklyReset = official.PrimaryWeekly.ResetTime
 	}
@@ -302,10 +346,56 @@ func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, sna
 	if !isFiltered {
 		filteredConvCount = convCount
 	}
+	fbCost, fbToks := s.agSavedFullWeekLocked()
 	s.mu.Unlock()
 
-	local = core.AggregateAGUsage(filteredRecs, filteredConvCount, now, weeklyReset, billingDay)
-	return official, local, execState, activeEmail, isFiltered
+	local = core.AggregateAGUsageWithWindows(filteredRecs, filteredConvCount, now, fiveHourReset, weeklyReset, billingDay)
+
+	if estimator != nil {
+		geminiWeek := core.SummarizeAGGeminiWeekUntil(filteredRecs, now, weeklyReset, official.SnapshotCapturedAt)
+		weeklyUsed := 0.0
+		if official.PrimaryWeekly != nil && !official.PrimaryWeekly.IsResetElapsed {
+			weeklyUsed = official.PrimaryWeekly.UsedFraction
+		}
+		recordObs := !includeAll &&
+			official.PrimaryWeekly != nil &&
+			!official.PrimaryWeekly.IsResetElapsed &&
+			!official.IsStale
+		weeklyEst = estimator.ObserveAndEstimateWeekly(
+			activeEmail,
+			weeklyReset,
+			weeklyUsed,
+			geminiWeek.EstimatedCostUSD,
+			geminiWeek.TotalTokens(),
+			geminiWeek.RequestCount,
+			recordObs,
+			fbCost,
+			fbToks,
+		)
+	}
+	return official, local, execState, weeklyEst, activeEmail, isFiltered
+}
+
+func detectAGRunningAgentsFromProcs(procs []platform.ClaudeTask, brainDir, cliDir string, now time.Time) core.AGRunningAgentSummary {
+	desktopAlive, cliAlive := false, false
+	for _, p := range procs {
+		switch p.Name {
+		case "Antigravity", "Language Server":
+			desktopAlive = true
+		case "agy CLI":
+			cliAlive = true
+		}
+	}
+	if !desktopAlive && !cliAlive {
+		return core.AGRunningAgentSummary{}
+	}
+	return core.DetectAGRunningAgents(
+		platform.AGDesktopSummaryDBPath(brainDir),
+		platform.AGCLISummaryDBPath(cliDir),
+		desktopAlive,
+		cliAlive,
+		now,
+	)
 }
 
 func (s *Store) syncAGFullWeekBasisLocked(official core.AGOfficialQuotaReport, local core.AGLocalUsageReport, activeEmail string) {
@@ -368,10 +458,15 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	s.mu.Lock()
 	s.ensureAGLocked()
 	idx := s.agIndex
+	estimator := s.agQuotaEstimator
+	auditMon := s.agSafetyAudit
 	inst := s.agBridgeInstallerLocked()
 	customCLI := s.prefs.AGAgyCLIPath
+	customBrain := s.prefs.AGBrainDir
+	customCLIDir := s.prefs.AGCLIConfigDir
 	billingDay := s.prefs.AGBillingAnchorDay
 	enabled := s.prefs.AGOfficialEnabled
+	needAudit := s.prefs.AGSafetyAuditDisplay != core.DisplayHidden || s.prefs.AGPillShowSafetyAudit
 	s.agRefreshing = true
 	s.mu.Unlock()
 	s.notify()
@@ -379,8 +474,21 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	now := time.Now()
 	bridgeStatus := inst.Status()
 	cliPath := platform.LocateAgyBinary(customCLI)
-	official, local, execState, activeEmail, isFiltered := s.computeAGReports(now, idx, inst.SnapshotPath(), billingDay)
+	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
 	procs := platform.ListAntigravityProcesses()
+	runningAgents := detectAGRunningAgentsFromProcs(procs, customBrain, customCLIDir, now)
+
+	var safetyReport core.AGSafetyAuditReport
+	if needAudit && auditMon != nil {
+		var fhReset, wkReset *time.Time
+		if official.PrimaryFiveHour != nil {
+			fhReset = official.PrimaryFiveHour.ResetTime
+		}
+		if official.PrimaryWeekly != nil {
+			wkReset = official.PrimaryWeekly.ResetTime
+		}
+		safetyReport = auditMon.Refresh(now, fhReset, wkReset, billingDay, true, false)
+	}
 
 	s.mu.Lock()
 	s.agBridge = bridgeStatus
@@ -388,14 +496,23 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	s.agOfficial = official
 	s.agLocal = local
 	s.agExecution = execState
+	s.agWeeklyEstimate = weeklyEst
 	s.agLocalFiltered = isFiltered
 	s.syncAGFullWeekBasisLocked(official, local, activeEmail)
 	s.agProcs = procs
+	s.agRunningAgents = runningAgents
+	if needAudit {
+		s.agSafetyReport = safetyReport
+	}
 	s.agRefreshing = false
 	if official.AgentState == "authenticating" && len(official.Buckets) == 0 {
-		s.agAuthRequired = true
+		hasKnownAccount := strings.TrimSpace(official.Email) != "" || strings.TrimSpace(s.agActiveEmail) != ""
+		if !hasKnownAccount || !official.HasSnapshot() || official.StaleAge >= 15*time.Second {
+			s.agAuthRequired = true
+		}
 	} else if official.HasSnapshot() && len(official.Buckets) > 0 {
 		s.agAuthRequired = false
+		s.agConsecutiveAuthRequired = 0
 	}
 
 	curTokens := local.Week.TotalTokens()
@@ -403,6 +520,8 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	s.agLastSeenTokens = curTokens
 
 	alreadySyncing := s.agSyncing
+	wakeGraceUntil := s.agWakeGraceUntil
+	authRequired := s.agAuthRequired
 	sinceLastAttempt := now.Sub(s.agLastAutoSync)
 	alertEnabled := s.prefs.AGAlertEnabled
 	zh := s.prefs.IsChinese()
@@ -427,19 +546,29 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	}
 
 	if forceSync {
-		go s.SyncAntigravityOfficial(true)
+		go s.syncAntigravityOfficial(true, true)
 		return
 	}
 
-	if !alreadySyncing && sinceLastAttempt >= 90*time.Second {
+	if !alreadySyncing && !now.Before(wakeGraceUntil) && sinceLastAttempt >= 90*time.Second {
 		age := official.StaleAge
-		if !official.HasSnapshot() || age >= 5*time.Minute || (tokensIncreased && age >= 2*time.Minute) {
-			go s.SyncAntigravityOfficial(false)
+		needsPeriodic := !official.HasSnapshot() || age >= 5*time.Minute || (tokensIncreased && age >= 2*time.Minute)
+		needsAuthSelfHeal := authRequired && strings.TrimSpace(official.Email) != "" && sinceLastAttempt >= 120*time.Second
+		if needsPeriodic || needsAuthSelfHeal {
+			go s.syncAntigravityOfficial(false, false)
 		}
 	}
 }
 
 func (s *Store) SyncAntigravityOfficial(force bool) {
+	s.syncAntigravityOfficial(force, false)
+}
+
+func (s *Store) SyncAntigravityOfficialUser() {
+	s.syncAntigravityOfficial(true, true)
+}
+
+func (s *Store) syncAntigravityOfficial(force, userInitiated bool) {
 	s.mu.Lock()
 	s.ensureAGLocked()
 	if s.agSyncing {
@@ -449,6 +578,10 @@ func (s *Store) SyncAntigravityOfficial(force bool) {
 	if !force && !s.agLastAutoSync.IsZero() && time.Since(s.agLastAutoSync) < 90*time.Second {
 		s.mu.Unlock()
 		return
+	}
+	if s.agRetryTimer != nil {
+		s.agRetryTimer.Stop()
+		s.agRetryTimer = nil
 	}
 	customCLI := s.prefs.AGAgyCLIPath
 	inst := s.agBridgeInstallerLocked()
@@ -471,17 +604,27 @@ func (s *Store) SyncAntigravityOfficial(force bool) {
 	s.agCLIPath = cliPath
 	switch res.Kind {
 	case AGSyncSynced:
+		s.agConsecutiveAuthRequired = 0
+		s.agTransientRetryAttempt = 0
 		s.agAuthRequired = false
 		s.agFeedback = ""
 	case AGSyncAuthRequired:
-		s.agAuthRequired = true
-		if zh {
-			s.agFeedback = "agy CLI 需要重新登录，点击按钮在终端完成登录后即可关闭终端。"
+		hasKnownAccount := s.agOfficial.HasSnapshot() && strings.TrimSpace(s.agOfficial.Email) != ""
+		if hasKnownAccount && s.agConsecutiveAuthRequired == 0 && !userInitiated {
+			// Guard against single-shot proxy/wake glitches on a known account: confirm once in 15s.
+			s.agConsecutiveAuthRequired = 1
+			s.scheduleAGSilentRetryLocked(15*time.Second, true)
 		} else {
-			s.agFeedback = "agy CLI requires sign-in. Complete login in terminal once, then close it."
+			s.agConsecutiveAuthRequired++
+			s.agAuthRequired = true
+			if zh {
+				s.agFeedback = "agy CLI 需要重新登录，点击按钮在终端完成登录后即可关闭终端。"
+			} else {
+				s.agFeedback = "agy CLI requires sign-in. Complete login in terminal once, then close it."
+			}
 		}
 	case AGSyncCLINotFound:
-		if force {
+		if force || userInitiated {
 			if zh {
 				s.agFeedback = "未找到 agy CLI，请先安装 Antigravity CLI 或在设置中指定路径。"
 			} else {
@@ -489,8 +632,14 @@ func (s *Store) SyncAntigravityOfficial(force bool) {
 			}
 		}
 	case AGSyncFailed:
-		if force || !s.agOfficial.HasSnapshot() {
+		if userInitiated || !s.agOfficial.HasSnapshot() {
 			s.agFeedback = res.ErrorMsg
+		}
+		backoffs := []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second}
+		if s.agTransientRetryAttempt < len(backoffs) {
+			delay := backoffs[s.agTransientRetryAttempt]
+			s.agTransientRetryAttempt++
+			s.scheduleAGSilentRetryLocked(delay, true)
 		}
 	}
 	s.mu.Unlock()
@@ -499,6 +648,30 @@ func (s *Store) SyncAntigravityOfficial(force bool) {
 	if res.Kind == AGSyncSynced {
 		s.RefreshAntigravity(false)
 	}
+}
+
+func (s *Store) scheduleAGSilentRetryLocked(delay time.Duration, force bool) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	if s.agRetryTimer != nil {
+		s.agRetryTimer.Stop()
+	}
+	s.agRetryTimer = time.AfterFunc(delay, func() {
+		s.syncAntigravityOfficial(force, false)
+	})
+}
+
+// OnSystemWake waits 5 seconds after system sleep/wake for network/proxy readiness before syncing.
+func (s *Store) OnSystemWake() {
+	s.mu.Lock()
+	enabled := s.prefs.AGOfficialEnabled
+	s.agWakeGraceUntil = time.Now().Add(5 * time.Second)
+	s.agTransientRetryAttempt = 0
+	if enabled {
+		s.scheduleAGSilentRetryLocked(5*time.Second, true)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Store) InstallAGBridge() {
@@ -589,21 +762,44 @@ func (s *Store) RefreshAntigravityLocal() {
 	s.mu.Lock()
 	s.ensureAGLocked()
 	idx := s.agIndex
+	estimator := s.agQuotaEstimator
+	auditMon := s.agSafetyAudit
 	inst := s.agBridgeInstallerLocked()
+	customBrain := s.prefs.AGBrainDir
+	customCLIDir := s.prefs.AGCLIConfigDir
 	billingDay := s.prefs.AGBillingAnchorDay
+	needAudit := s.prefs.AGSafetyAuditDisplay != core.DisplayHidden || s.prefs.AGPillShowSafetyAudit
 	s.mu.Unlock()
 
 	now := time.Now()
-	official, local, execState, activeEmail, isFiltered := s.computeAGReports(now, idx, inst.SnapshotPath(), billingDay)
+	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
 	procs := platform.ListAntigravityProcesses()
+	runningAgents := detectAGRunningAgentsFromProcs(procs, customBrain, customCLIDir, now)
+
+	var safetyReport core.AGSafetyAuditReport
+	if needAudit && auditMon != nil {
+		var fhReset, wkReset *time.Time
+		if official.PrimaryFiveHour != nil {
+			fhReset = official.PrimaryFiveHour.ResetTime
+		}
+		if official.PrimaryWeekly != nil {
+			wkReset = official.PrimaryWeekly.ResetTime
+		}
+		safetyReport = auditMon.Refresh(now, fhReset, wkReset, billingDay, false, false)
+	}
 
 	s.mu.Lock()
 	s.agOfficial = official
 	s.agLocal = local
 	s.agExecution = execState
+	s.agWeeklyEstimate = weeklyEst
 	s.agLocalFiltered = isFiltered
 	s.syncAGFullWeekBasisLocked(official, local, activeEmail)
 	s.agProcs = procs
+	s.agRunningAgents = runningAgents
+	if needAudit {
+		s.agSafetyReport = safetyReport
+	}
 	s.mu.Unlock()
 	s.notify()
 }
@@ -611,6 +807,14 @@ func (s *Store) RefreshAntigravityLocal() {
 func (s *Store) SetAGExecutionForTest(exec core.AGExecutionState) {
 	s.mu.Lock()
 	s.agExecution = exec
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *Store) SetAGPlanCTestOverlay(running core.AGRunningAgentSummary, audit core.AGSafetyAuditReport) {
+	s.mu.Lock()
+	s.agRunningAgents = running
+	s.agSafetyReport = audit
 	s.mu.Unlock()
 	s.notify()
 }

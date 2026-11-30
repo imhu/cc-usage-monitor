@@ -151,6 +151,21 @@ func AGSnapshotFile(customCLIDir string) string {
 	return filepath.Join(AGCLIConfigDir(customCLIDir), "usage-monitor-snapshot.json")
 }
 
+// AGDesktopSummaryDBPath returns ~/.gemini/antigravity/conversation_summaries.db.
+func AGDesktopSummaryDBPath(customBrainDir string) string {
+	return filepath.Join(filepath.Dir(AGBrainDir(customBrainDir)), "conversation_summaries.db")
+}
+
+// AGCLISummaryDBPath returns ~/.gemini/antigravity-cli/conversation_summaries.db.
+func AGCLISummaryDBPath(customCLIDir string) string {
+	return filepath.Join(AGCLIConfigDir(customCLIDir), "conversation_summaries.db")
+}
+
+// AGCLILogDir returns ~/.gemini/antigravity-cli/log.
+func AGCLILogDir(customCLIDir string) string {
+	return filepath.Join(AGCLIConfigDir(customCLIDir), "log")
+}
+
 // AGDesktopConfigDir returns %APPDATA%\Antigravity on Windows.
 func AGDesktopConfigDir() string {
 	roaming := strings.TrimSpace(os.Getenv("APPDATA"))
@@ -158,6 +173,15 @@ func AGDesktopConfigDir() string {
 		return ""
 	}
 	return filepath.Join(roaming, "Antigravity")
+}
+
+// AGDesktopLanguageServerLogPath returns %APPDATA%\Antigravity\logs\language_server.log.
+func AGDesktopLanguageServerLogPath() string {
+	dir := AGDesktopConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "logs", "language_server.log")
 }
 
 // AGCredentialScopeFile returns %APPDATA%\Antigravity\credential-user-scope.

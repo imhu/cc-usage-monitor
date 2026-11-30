@@ -88,6 +88,10 @@ func (m *PopoverModel) renderAGBody(c *ui.Context, st service.ViewState, now tim
 		sep()
 		m.renderAGLimitsSection(c, st, now, zh)
 	}
+	if shouldShowAGSafetyAudit(st) {
+		sep()
+		m.renderAGSafetyAuditSection(c, st, now, zh)
+	}
 	if showSpeed {
 		sep()
 		m.renderAGSpeedSection(c, st, now, zh)
@@ -98,14 +102,52 @@ func (m *PopoverModel) renderAGBody(c *ui.Context, st service.ViewState, now tim
 	}
 }
 
+func agRunningAgentsTooltip(agents []core.AGRunningAgentInfo, now time.Time, zh bool) string {
+	if len(agents) == 0 {
+		return ""
+	}
+	var lines []string
+	for _, a := range agents {
+		line := a.Title
+		if a.SubagentCount > 0 {
+			if zh {
+				line += fmt.Sprintf(" (+%d 子任务)", a.SubagentCount)
+			} else {
+				line += fmt.Sprintf(" (+%d sub)", a.SubagentCount)
+			}
+		}
+		if a.LastModifiedAt != nil {
+			line += " · " + core.FormatRelative(*a.LastModifiedAt, now, zh)
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh bool) {
 	procs := st.AG.Processes
+	running := st.AG.RunningAgents
+	now := time.Now()
 	expanded := m.agProcExpanded || st.Prefs.AGProcessesDisplay == core.DisplayDetailed
 	ui.Column(c).FillWidth().Margin(0, 0, 8, 0).Gap(4).Children(func() {
 		SectionHeader(c, "ag-sec-proc", tr(zh, "活跃进程", "Processes"), !expanded, func() {
 			m.agProcExpanded = !m.agProcExpanded
 		}, func() {
-			ui.Text(c, fmt.Sprintf("%d", len(procs))).FontSize(10.5).TextColor(ColorSecondary).FontFeatures("tnum").SingleLine()
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if running.TotalCount() > 0 {
+					runLbl := fmt.Sprintf("%d running", running.TotalCount())
+					if zh {
+						runLbl = fmt.Sprintf("%d 运行中", running.TotalCount())
+					}
+					badge := ui.Row(c.Key("ag-run-hdr")).Gap(4).AlignItems(ui.Center).
+						Tooltip(agRunningAgentsTooltip(running.AllAgents(), now, zh))
+					badge.Children(func() {
+						ui.Box(c).Size(5, 5).Radius(2.5).Background(ColorAGAccent)
+						ui.Text(c, runLbl).FontSize(10.5).FontWeight(500).TextColor(ColorAGAccent).FontFeatures("tnum").SingleLine()
+					})
+				}
+				ui.Text(c, fmt.Sprintf("%d", len(procs))).FontSize(10.5).TextColor(ColorSecondary).FontFeatures("tnum").SingleLine()
+			})
 		})
 		if expanded {
 			if len(procs) == 0 {
@@ -117,6 +159,16 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 				for _, task := range procs {
 					t := task
 					row := ui.Row(c.Key(fmt.Sprintf("ag-proc-%d-%s", t.PID, t.Name))).FillWidth().Height(24).Padding(0, 4).Gap(7).Radius(6).AlignItems(ui.Center)
+					var rowAgents []core.AGRunningAgentInfo
+					switch t.Name {
+					case "Antigravity":
+						rowAgents = running.DesktopAgents
+					case "agy CLI":
+						rowAgents = running.CLIAgents
+					}
+					if len(rowAgents) > 0 {
+						row.Tooltip(agRunningAgentsTooltip(rowAgents, now, zh))
+					}
 					hov := row.Hovered()
 					if hov {
 						row.Background(ColorHover)
@@ -124,6 +176,16 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 					row.Children(func() {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(ColorLive)
 						ui.Text(c, t.Name).FontSize(11.5).FontWeight(500).TextColor(ColorText).SingleLine()
+						if len(rowAgents) > 0 {
+							rl := fmt.Sprintf("%d running", len(rowAgents))
+							if zh {
+								rl = fmt.Sprintf("%d 运行中", len(rowAgents))
+							}
+							ui.Row(c).Gap(3).AlignItems(ui.Center).Children(func() {
+								ui.Box(c).Size(4.5, 4.5).Radius(2.25).Background(ColorAGAccent)
+								ui.Text(c, rl).FontSize(10).FontWeight(500).TextColor(ColorAGAccent).FontFeatures("tnum").SingleLine()
+							})
+						}
 						if t.Detached {
 							Chip(c, tr(zh, "无终端", "Detached"), ColorWarning)
 						}
@@ -221,7 +283,7 @@ func (m *PopoverModel) renderAGLimitsSection(c *ui.Context, st service.ViewState
 					})
 					if st.AG.CLIBinaryPath != "" {
 						FooterButton(c, "ag-btn-sync", IconRefresh, tr(zh, "立即同步", "Sync now"), st.AG.IsSyncing, func() {
-							go m.Store.SyncAntigravityOfficial(true)
+							go m.Store.SyncAntigravityOfficialUser()
 						})
 					} else if m.Actions.OpenSettings != nil {
 						FooterButton(c, "ag-btn-cfg", IconSliders, tr(zh, "配置路径", "Set path"), false, m.Actions.OpenSettings)
@@ -753,22 +815,23 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 		})
 
 		// 3-tier Spend Projection:
-		// 1) Current week official ratio (>= 10% usage),
-		// 2) Borrowed full-week basis from a previous >= 10% week,
-		// 3) Fallback to current-period daily run-rate.
+		// 1) Calibrated Gemini weekly capacity (Theil-Sen median slope + Empirical Bayes prior),
+		// 2) Legacy saved full-week basis fallback,
+		// 3) Current-period daily run-rate fallback.
 		var projCost *float64
 		var projTokens int64
 		projIsRunRate := false
+		projIsCalibrated := false
 		if span != core.SpanDay {
 			monthDays := 30.0
 			if local.MonthPeriod != nil && local.MonthPeriod.TotalDays > 0 {
 				monthDays = float64(local.MonthPeriod.TotalDays)
 			}
 			weeksInMonth := monthDays / 7.0
-			if off.PrimaryWeekly != nil && !off.PrimaryWeekly.IsResetElapsed &&
-				off.PrimaryWeekly.UsedFraction >= 0.10 && local.Week.EstimatedCostUSD > 0 {
-				fullWeekCost := local.Week.EstimatedCostUSD / off.PrimaryWeekly.UsedFraction
-				fullWeekTok := float64(local.Week.TotalTokens()) / off.PrimaryWeekly.UsedFraction
+			if cal := st.AG.WeeklyQuotaEstimate; cal != nil && cal.FullCostUSD > 0 {
+				projIsCalibrated = !cal.UsedPriorOnly
+				fullWeekCost := cal.FullCostUSD
+				fullWeekTok := float64(cal.FullTokens)
 				if span == core.SpanMonth {
 					v := fullWeekCost * weeksInMonth
 					projCost = &v
@@ -776,7 +839,7 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 				} else {
 					v := fullWeekCost
 					projCost = &v
-					projTokens = int64(fullWeekTok)
+					projTokens = cal.FullTokens
 				}
 			} else if st.AG.SavedFullWeekCostUSD > 0 {
 				fullWeekCost := st.AG.SavedFullWeekCostUSD
@@ -824,15 +887,21 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 
 					if projCost != nil {
 						projTip := tr(zh,
-							fmt.Sprintf("满额预计用量：%s · ~%s tokens\n按官方周限额已用比例推算用满 100%% 时的大致总量，仅供体感参考。",
+							fmt.Sprintf("满额预计用量：%s · ~%s tokens\n沿用历史周期满额基准估算用满 100%% 时的大致总量，仅供体感参考。",
 								money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
-							fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nExtrapolated from official weekly limit percentage assuming 100%% usage.",
+							fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nUsing historical weekly full-quota prior.",
 								money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
-						if projIsRunRate {
+						if projIsCalibrated {
 							projTip = tr(zh,
-								fmt.Sprintf("按当前节奏预计：%s · ~%s tokens\n本周额度尚不足 10%%，暂按本周期日均消耗推算；达到 10%% 后自动切换为官方配额满额推算。",
+								fmt.Sprintf("满额预计用量：%s · ~%s tokens\n基于 Gemini 额度族 Δ花费/Δ用量%% 斜率与跨周经验贝叶斯平滑校准。",
 									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
-								fmt.Sprintf("Projected at current pace: %s · ~%s tokens\nWeekly usage is under 10%%; extrapolated from current daily pace until 10%% is reached.",
+								fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nCalibrated via Theil-Sen slope & Empirical Bayes across weekly resets.",
+									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
+						} else if projIsRunRate {
+							projTip = tr(zh,
+								fmt.Sprintf("按当前节奏预计：%s · ~%s tokens\n本周样本尚不足，暂按本周期日均消耗推算；达到校准门槛后自动切换为官方配额满额推算。",
+									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
+								fmt.Sprintf("Projected at current pace: %s · ~%s tokens\nExtrapolated from current daily pace until weekly quota calibration threshold is reached.",
 									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
 						}
 						ui.Text(c, tr(zh, "预计 "+money.Whole(*projCost), "→ "+money.Whole(*projCost))).

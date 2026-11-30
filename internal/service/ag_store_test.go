@@ -440,3 +440,33 @@ func TestAGCredentialScopeEventIgnoresSameContentAndTriggersOnChange(t *testing.
 	}
 	s.mu.RUnlock()
 }
+
+func TestClassifyAGAuthProbeFailure(t *testing.T) {
+	// 1. Definitive revocation -> AuthRequired
+	res := ClassifyAGAuthProbeFailure("E1128 08:00:00] oauth2: cannot fetch token: invalid_grant", true)
+	if res.Kind != AGSyncAuthRequired {
+		t.Fatalf("expected AuthRequired on invalid_grant, got %+v", res)
+	}
+	res = ClassifyAGAuthProbeFailure("W1128 08:00:00] keyringauth: no token stored", true)
+	if res.Kind != AGSyncAuthRequired {
+		t.Fatalf("expected AuthRequired on keyringauth: no token, got %+v", res)
+	}
+
+	// 2. Transient network/proxy errors during OAuth refresh -> Failed (not AuthRequired)
+	res = ClassifyAGAuthProbeFailure("W1128 08:00:00] Post \"https://oauth2.googleapis.com/token\": EOF", true)
+	if res.Kind != AGSyncFailed {
+		t.Fatalf("expected transient Failed on oauth EOF, got %+v", res)
+	}
+
+	// 3. Keyring holds token -> never claim logged out on timeout
+	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] keyringauth: loaded token", true)
+	if res.Kind != AGSyncFailed {
+		t.Fatalf("expected Failed when keyring token exists, got %+v", res)
+	}
+
+	// 4. Authenticating timeout without keyring token or network error -> AuthRequired
+	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] starting cli", true)
+	if res.Kind != AGSyncAuthRequired {
+		t.Fatalf("expected AuthRequired on clean authenticating timeout, got %+v", res)
+	}
+}

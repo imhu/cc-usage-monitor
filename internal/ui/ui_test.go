@@ -774,3 +774,54 @@ func TestGenerateReadmeScreenshots(t *testing.T) {
 	renderPillShot("pill-claude-en.png", core.ProviderClaude, core.LangEN, false)
 	renderPillShot("pill-antigravity-en.png", core.ProviderAntigravity, core.LangEN, true)
 }
+
+func TestAntigravityRunningAgentsAndSafetyAuditRender(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	store := service.NewStore(nil)
+	store.SetDemoState()
+	store.SetActiveProvider(core.ProviderAntigravity)
+	store.UpdatePrefs(func(p *core.Preferences) {
+		p.Language = core.LangZH
+		p.AGSafetyAuditDisplay = core.DisplayDetailed
+		p.AGSafetyAuditTab = "today"
+		p.AGPillShowRunningAgents = true
+		p.AGPillShowSafetyAudit = true
+	})
+
+	store.SetAGPlanCTestOverlay(
+		core.AGRunningAgentSummary{
+			DesktopAgents: []core.AGRunningAgentInfo{
+				{ID: "conv-1", Title: "Refactor auth", Source: core.AGAgentDesktop, SubagentCount: 2},
+			},
+		},
+		core.AGSafetyAuditReport{
+			Today: core.AGSafetyAuditWindowSummary{
+				Stage2Calls:          4,
+				Stage2InputChars:     80000,
+				Stage3Calls:          2,
+				Stage3FalsePositives: 1,
+				Stage3InputChars:     120000,
+				RateLimit429Count:    1,
+				EstStage2InputTokens: 21000,
+				EstStage3InputTokens: 31500,
+				EstimatedCostUSD:     11.13,
+			},
+			AllTime: core.AGSafetyAuditWindowSummary{Stage3Calls: 2},
+		},
+	)
+
+	pop := NewPopoverModel(store, PopoverActions{})
+	pt := ui.NewTesterWith(pop.View, int(PopoverWidth), 920, ui.TesterOptions{Dark: true})
+	for _, want := range []string{"1 运行中", "后台审查损耗", "额外消耗", "429 限流 1 次"} {
+		if !pt.HasText(want) {
+			t.Errorf("AG popover missing Plan C text %q; got %q", want, pt.Texts())
+		}
+	}
+
+	pill := NewFloatingPillModel(store, PillActions{})
+	pw := PillTargetWidth(store.ViewState())
+	ft := ui.NewTesterWith(pill.View, pw, PillHeight, ui.TesterOptions{Dark: true})
+	if !ft.HasText("审查") || !ft.HasText("429!") {
+		t.Errorf("AG floating pill missing safety audit / running agent metrics; got %q", ft.Texts())
+	}
+}

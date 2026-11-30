@@ -7,9 +7,18 @@ import (
 )
 
 func AggregateAGUsage(records []AGTranscriptRecord, conversationCount int, now time.Time, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
+	return AggregateAGUsageWithWindows(records, conversationCount, now, nil, officialWeeklyReset, billingDay)
+}
+
+func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount int, now time.Time, officialFiveHourReset, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
 	loc := now.Location()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	fiveHoursAgo := now.Add(-5 * time.Hour)
+	var fiveHourStart time.Time
+	if officialFiveHourReset != nil && officialFiveHourReset.After(now) {
+		fiveHourStart = officialFiveHourReset.Add(-5 * time.Hour)
+	} else {
+		fiveHourStart = now.Add(-5 * time.Hour)
+	}
 
 	var weekStart, weekEnd time.Time
 	if officialWeeklyReset != nil && officialWeeklyReset.After(now) {
@@ -52,7 +61,7 @@ func AggregateAGUsage(records []AGTranscriptRecord, conversationCount int, now t
 		if !r.Timestamp.Before(todayStart) {
 			todayRecs = append(todayRecs, r)
 		}
-		if !r.Timestamp.Before(fiveHoursAgo) {
+		if !r.Timestamp.Before(fiveHourStart) {
 			fiveHourRecs = append(fiveHourRecs, r)
 		}
 		if !r.Timestamp.Before(weekStart) {
@@ -319,6 +328,31 @@ func makeAGPeriodInfo(start, end, now time.Time, fallbackDays int) AGBillingPeri
 	}
 }
 
+// SummarizeAGGeminiWeekUntil aggregates only Gemini-quota-family records inside the current
+// weekly window up to cutoffAt (or now), used for calibrating full-week Gemini quota estimates.
+func SummarizeAGGeminiWeekUntil(records []AGTranscriptRecord, now time.Time, officialWeeklyReset, cutoffAt *time.Time) AGUsageWindowSummary {
+	var weekStart time.Time
+	if officialWeeklyReset != nil && officialWeeklyReset.After(now) {
+		weekStart = officialWeeklyReset.Add(-7 * 24 * time.Hour)
+	} else {
+		weekStart = now.Add(-7 * 24 * time.Hour)
+	}
+	effectiveCutoff := now
+	if cutoffAt != nil && cutoffAt.Before(effectiveCutoff) {
+		effectiveCutoff = *cutoffAt
+	}
+	var filtered []AGTranscriptRecord
+	for _, r := range records {
+		if r.Timestamp.Before(weekStart) || r.Timestamp.After(effectiveCutoff) {
+			continue
+		}
+		if IsGeminiQuotaFamily(r.Model) {
+			filtered = append(filtered, r)
+		}
+	}
+	return summarizeAGRecords(filtered)
+}
+
 func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 	var uncached, cacheRead, output int64
 	var costUSD, savingsUSD float64
@@ -328,9 +362,9 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 		uncached += r.InputTokens
 		cacheRead += r.CacheReadTokens
 		output += r.OutputTokens
-		if p := AGPriceFor(r.Model); p != nil {
+		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
 			costUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
-			savingsUSD += p.CacheSavingsUSD(r.CacheReadTokens)
+			savingsUSD += p.CacheSavingsUSD(r.CacheReadTokens, r.InputTokens)
 		} else {
 			unpricedMap[r.Model] = true
 		}
@@ -355,10 +389,13 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 
 func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 	type acc struct {
-		uncached  int64
-		cacheRead int64
-		output    int64
-		count     int
+		uncached   int64
+		cacheRead  int64
+		output     int64
+		count      int
+		pricedAny  bool
+		costUSD    float64
+		savingsUSD float64
 	}
 	grouped := map[string]*acc{}
 	for _, r := range records {
@@ -371,14 +408,19 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 		a.cacheRead += r.CacheReadTokens
 		a.output += r.OutputTokens
 		a.count++
+		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+			a.pricedAny = true
+			a.costUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			a.savingsUSD += p.CacheSavingsUSD(r.CacheReadTokens, r.InputTokens)
+		}
 	}
 
 	out := make([]AGModelUsageSummary, 0, len(grouped))
 	for model, a := range grouped {
 		var costPtr, savingsPtr *float64
-		if p := AGPriceFor(model); p != nil {
-			c := p.CostUSD(a.uncached, a.cacheRead, a.output)
-			s := p.CacheSavingsUSD(a.cacheRead)
+		if a.pricedAny {
+			c := a.costUSD
+			s := a.savingsUSD
 			costPtr = &c
 			savingsPtr = &s
 		}
@@ -568,7 +610,7 @@ func buildAGDailyTrend(records []AGTranscriptRecord, now time.Time, days int) []
 		b.cacheRead += r.CacheReadTokens
 		b.output += r.OutputTokens
 		b.requests++
-		if p := AGPriceFor(r.Model); p != nil {
+		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
 			b.cost += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
 		}
 	}

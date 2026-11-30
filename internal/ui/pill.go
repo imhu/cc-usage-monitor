@@ -94,14 +94,20 @@ func PillTargetWidth(st service.ViewState) int {
 	if provider == core.ProviderAntigravity {
 		cols := buildAGPillColumns(st, money, zh)
 		const iconW = 16.0
-		if len(cols) == 0 {
+		runW := 0.0
+		if st.Prefs.AGPillShowRunningAgents && st.AG.RunningAgents.TotalCount() > 0 {
+			runW = 11.0 + estimatePillTextWidth(fmt.Sprintf("%d", st.AG.RunningAgents.TotalCount()), 10.5) + 4.0
+		}
+		if len(cols) == 0 && runW == 0 {
 			return PillMinWidth
 		}
 		var w float64
-		if len(cols) == 1 {
-			w = chromeW + iconW + gap + estimatePillTextWidth(cols[0].val, 12.5)
+		if len(cols) == 0 {
+			w = chromeW + iconW + gap + runW
+		} else if len(cols) == 1 {
+			w = chromeW + iconW + gap + runW + estimatePillTextWidth(cols[0].val, 12.5)
 		} else {
-			w = chromeW + iconW + gap*float64(len(cols))
+			w = chromeW + iconW + runW + gap*float64(len(cols))
 			for _, col := range cols {
 				topW := estimatePillTextWidth(col.top, 8.5)
 				valW := estimatePillTextWidth(col.val, 11.0)
@@ -239,16 +245,27 @@ func (m *FloatingPillModel) View(c *ui.Context) {
 	} else {
 		cols = buildClaudePillColumns(st, now, money, zh)
 	}
-	sig := pillSignature(provider, zh, st.Prefs.IconStyle, cols)
+	agRunCount := 0
+	if provider == core.ProviderAntigravity && st.Prefs.AGPillShowRunningAgents {
+		agRunCount = st.AG.RunningAgents.TotalCount()
+	}
+	sig := pillSignature(provider, zh, st.Prefs.IconStyle, agRunCount, cols)
 
 	pill.Children(func() {
 		content := ui.Row(c.Key("mini-pill-content")).Gap(9).AlignItems(ui.Center).Shrink(0)
 		content.Children(func() {
 			if provider == core.ProviderAntigravity {
-				AntigravityLogoAnimated(c, "ag-pill-logo", 16, agExecuting)
+				if agRunCount > 0 {
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						AntigravityLogoAnimated(c, "ag-pill-logo", 16, agExecuting)
+						AGRunningAgentBadge(c, "ag-pill-run", agRunCount, true)
+					})
+				} else {
+					AntigravityLogoAnimated(c, "ag-pill-logo", 16, agExecuting)
+				}
 				if len(cols) == 1 {
 					ui.Text(c, cols[0].val).FontSize(12.5).FontWeight(600).TextColor(cols[0].col).FontFeatures("tnum").SingleLine()
-				} else {
+				} else if len(cols) > 1 {
 					renderPillColumns(c, cols)
 				}
 				return
@@ -300,6 +317,29 @@ func (m *FloatingPillModel) View(c *ui.Context) {
 	})
 }
 
+// AGRunningAgentBadge renders the brand-blue breathing dot + active agent count.
+func AGRunningAgentBadge(c *ui.Context, key string, count int, animate bool) {
+	ui.Row(c.Key(key)).Gap(3).AlignItems(ui.Center).Children(func() {
+		ui.Box(c.Key(key + "-dot")).Size(9, 9).Draw(func(p *ui.Painter, r ui.Rect) {
+			cx := r.X + r.W/2
+			cy := r.Y + r.H/2
+			pulse := float32(0.75)
+			if animate && !p.Preferences().ReduceMotion {
+				p.AnimationFrameRate(30)
+				const period = 1.8
+				sec := float64(p.Now().UnixNano()) / 1e9
+				phase := math.Mod(sec, period) / period
+				pulse = float32(0.5 - 0.5*math.Cos(2*math.Pi*phase))
+			}
+			haloR := float32(3.0 + 1.4*pulse)
+			p.Fill(ui.Rect{X: cx - haloR, Y: cy - haloR, W: haloR * 2, H: haloR * 2}, ColorAGAccent.Alpha(0.18+0.24*pulse), haloR)
+			dotR := float32(2.2)
+			p.Fill(ui.Rect{X: cx - dotR, Y: cy - dotR, W: dotR * 2, H: dotR * 2}, ColorAGAccent.Alpha(0.78+0.22*pulse), dotR)
+		})
+		ui.Text(c, fmt.Sprintf("%d", count)).FontSize(10.5).FontWeight(600).TextColor(ColorAGAccent).FontFeatures("tnum").SingleLine()
+	})
+}
+
 func renderPillColumns(c *ui.Context, cols []pillCol) {
 	for _, col := range cols {
 		ui.Column(c).Center().Gap(0).Children(func() {
@@ -309,7 +349,7 @@ func renderPillColumns(c *ui.Context, cols []pillCol) {
 	}
 }
 
-func pillSignature(provider core.ProviderKind, zh bool, iconStyle core.IconStyle, cols []pillCol) string {
+func pillSignature(provider core.ProviderKind, zh bool, iconStyle core.IconStyle, agRunCount int, cols []pillCol) string {
 	var sb strings.Builder
 	sb.WriteString(string(provider))
 	if zh {
@@ -318,6 +358,9 @@ func pillSignature(provider core.ProviderKind, zh bool, iconStyle core.IconStyle
 		sb.WriteString("|en|")
 	}
 	sb.WriteString(string(iconStyle))
+	if agRunCount > 0 {
+		fmt.Fprintf(&sb, "|r=%d", agRunCount)
+	}
 	for _, col := range cols {
 		sb.WriteByte('|')
 		sb.WriteString(col.top)
@@ -425,6 +468,19 @@ func buildAGPillColumns(st service.ViewState, money core.MoneyFormat, zh bool) [
 			cols = append(cols, pillCol{lbl, fmt.Sprintf("%d%%", int(math.Round(usedPct))), AGLevelColor(usedPct/100.0, false)})
 		} else {
 			cols = append(cols, pillCol{lbl, "--", ColorSecondary})
+		}
+	}
+	if st.Prefs.AGPillShowSafetyAudit {
+		lbl := tr(zh, "审查", "AUDIT")
+		todayAudit := st.AG.SafetyAudit.Today
+		if !todayAudit.HasCloudOverhead() {
+			cols = append(cols, pillCol{lbl, "1.0×", ColorAGSafeGreen})
+		} else {
+			val := formatAGAuditMultiplier(todayAudit, local.Today.EstimatedCostUSD)
+			if todayAudit.RateLimit429Count > 0 {
+				val = "429!"
+			}
+			cols = append(cols, pillCol{lbl, val, agAuditSeverityColor(todayAudit, local.Today.EstimatedCostUSD)})
 		}
 	}
 	return cols

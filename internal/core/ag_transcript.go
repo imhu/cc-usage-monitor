@@ -225,6 +225,7 @@ type agTimingCacheEntry struct {
 type AGTranscriptIndex struct {
 	mu          sync.Mutex
 	brainDir    string
+	ledger      *AGUsageLedger
 	cursors     map[string]*agFileCursor
 	timingCache map[string]*agTimingCacheEntry
 }
@@ -234,6 +235,21 @@ func NewAGTranscriptIndex(brainDir string) *AGTranscriptIndex {
 		brainDir:    brainDir,
 		cursors:     map[string]*agFileCursor{},
 		timingCache: map[string]*agTimingCacheEntry{},
+	}
+}
+
+func (idx *AGTranscriptIndex) SetLedger(ledger *AGUsageLedger) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.ledger = ledger
+}
+
+func (idx *AGTranscriptIndex) FlushLedger() {
+	idx.mu.Lock()
+	ledger := idx.ledger
+	idx.mu.Unlock()
+	if ledger != nil {
+		ledger.Flush(time.Now())
 	}
 }
 
@@ -261,12 +277,18 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 	if idx.brainDir == "" {
 		idx.cursors = map[string]*agFileCursor{}
 		idx.timingCache = map[string]*agTimingCacheEntry{}
+		if idx.ledger != nil {
+			return idx.ledger.MergeAndPersist(nil, time.Now(), false)
+		}
 		return nil, 0
 	}
 	entries, err := os.ReadDir(idx.brainDir)
 	if err != nil {
 		idx.cursors = map[string]*agFileCursor{}
 		idx.timingCache = map[string]*agTimingCacheEntry{}
+		if idx.ledger != nil {
+			return idx.ledger.MergeAndPersist(nil, time.Now(), false)
+		}
 		return nil, 0
 	}
 
@@ -278,6 +300,7 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 	activePaths := make(map[string]bool, len(entries))
 	convIDs := make(map[string]bool, len(entries))
 	recentConvs := make(map[string]bool)
+	liveByConv := map[string][]AGTranscriptRecord{}
 
 	for _, ent := range entries {
 		name := ent.Name()
@@ -326,12 +349,27 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 				cur.lastEvent = lastEv
 			}
 			if len(recs) > 0 {
+				var firstNewKnown string
+				for _, r := range recs {
+					if !strings.EqualFold(r.Model, "unknown") && strings.TrimSpace(r.Model) != "" {
+						firstNewKnown = r.Model
+						break
+					}
+				}
+				if firstNewKnown != "" {
+					for i := range cur.records {
+						if strings.EqualFold(cur.records[i].Model, "unknown") {
+							cur.records[i].Model = firstNewKnown
+						}
+					}
+				}
 				cur.records = append(cur.records, recs...)
 			}
 		}
 
 		if len(cur.records) > 0 {
 			convIDs[name] = true
+			liveByConv[name] = cur.records
 			var timings map[int]AGStepTiming
 			if agHasRecentRecord(cur.records, recentCutoff) {
 				recentConvs[name] = true
@@ -363,6 +401,17 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 		if !recentConvs[convID] {
 			delete(idx.timingCache, convID)
 		}
+	}
+
+	if idx.ledger != nil {
+		merged, totalConvs := idx.ledger.MergeAndPersist(liveByConv, time.Now(), false)
+		// Preserve live records' StepIndex / TTFTMs / DurationMs / DecodeMs while appending archived conversations.
+		for _, rec := range merged {
+			if _, isLive := liveByConv[rec.ConversationID]; !isLive {
+				records = append(records, rec)
+			}
+		}
+		return records, totalConvs
 	}
 
 	return records, len(convIDs)
