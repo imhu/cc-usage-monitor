@@ -145,7 +145,7 @@ func DefaultPreferences() Preferences {
 		AGShowEstimatedSpeed: true,
 		AGProcessesDisplay:      DisplayCompact,
 		AGPillShowFiveHour:      true,
-		AGPillShowRunningAgents: true,
+		AGPillShowRunningAgents: false,
 		AGSafetyAuditDisplay:    DisplayDetailed,
 		AGSafetyAuditTab:        "today",
 		AGCostSpan:              SpanWeek,
