@@ -346,3 +346,126 @@ func TestAGSafetyAuditParserMonitorAndAggregation(t *testing.T) {
 func (w AGSafetyAuditWindowSummary) RateLimit429CountEquals(want int) bool {
 	return w.RateLimit429Count == want
 }
+
+func TestAGSafetyAuditV021CalibrationFailureAndDedupe(t *testing.T) {
+	// 1. Model Tier Flash pricing & Gemini-only window totals
+	pLite := AGPriceFor("MODEL_TIER_FLASH_LITE")
+	pFlash := AGPriceFor("MODEL_TIER_FLASH")
+	if pLite == nil || pLite.InputPerMillion != 0.30 || pFlash == nil || pFlash.InputPerMillion != 0.50 {
+		t.Fatalf("unexpected MODEL_TIER pricing: lite=%+v flash=%+v", pLite, pFlash)
+	}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	win := summarizeAGRecords([]AGTranscriptRecord{
+		{Timestamp: now, Model: "gemini-4-neon", InputTokens: 1_000_000, CacheReadTokens: 0, OutputTokens: 0},
+		{Timestamp: now, Model: "claude-sonnet-4-5", InputTokens: 1_000_000, CacheReadTokens: 0, OutputTokens: 1_000_000},
+	})
+	if math.Abs(win.GeminiCostUSD-3.0) > 1e-6 || win.GeminiUncachedInputTokens != 1_000_000 {
+		t.Fatalf("expected GeminiCostUSD=3.0 & GeminiUncachedInputTokens=1M (excluding Claude), got cost=%v tok=%d",
+			win.GeminiCostUSD, win.GeminiUncachedInputTokens)
+	}
+	if win.EstimatedCostUSD <= win.GeminiCostUSD {
+		t.Fatalf("expected total cost > GeminiCostUSD, got total=%v gemini=%v", win.EstimatedCostUSD, win.GeminiCostUSD)
+	}
+
+	// 2. S2 3.0 chars/token + 12K rubric + 17% cache hit & unbilled rejected 429
+	billedS2 := newAGSafetyAuditEvent(AGSafetyAuditEvent{
+		T: 1700000000.123456, S: AGAuditStage2, Src: AGAuditCLI,
+		InChars: 30000, OutChars: 300, DurMs: 500, Model: "MODEL_TIER_FLASH_LITE",
+	})
+	inTok, cacheTok, outTok := EstimateAGAuditEventTokens(billedS2)
+	// 30000/3.0 + 12000 = 22000 total input -> 17% cached = 3740, uncached = 18260, out = 100
+	if inTok != 18260 || cacheTok != 3740 || outTok != 100 {
+		t.Fatalf("unexpected S2 token calibration: in=%d cache=%d out=%d", inTok, cacheTok, outTok)
+	}
+
+	rejectedS2 := newAGSafetyAuditEvent(AGSafetyAuditEvent{
+		T: 1700000001.123456, S: AGAuditStage2, Src: AGAuditCLI,
+		InChars: 30000, OutChars: 0, DurMs: 100, RateLimited: true, FK: "429",
+	})
+	if rejectedS2.IsBilled() || EstimateAGAuditEventCostUSD(rejectedS2) != 0 {
+		t.Fatalf("expected rejected 429 with outChars=0 to be unbilled")
+	}
+
+	// 3. Failure parsing: triggered=true free text must NOT trigger 429; failed S3 excluded from FP rate; FIFO fallback
+	chunk := "" +
+		"I1201 10:00:00.100000 101 runner.go:1] Monitor sir_flash_lite FINISHED: triggered=true duration=200ms reason=\"Mentions HTTP 429 inside explanation\"\n" +
+		"I1201 10:00:01.000000 201 llm_monitor.go:1] LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_FLASH_LITE)\n" +
+		"I1201 10:00:01.200000 201 llm_monitor.go:2] LLM Monitor sir_flash_lite: LLM_CALL_FAILED (code 500)\n" +
+		"I1201 10:00:01.300000 202 runner.go:2] Monitor sir_flash_lite FINISHED: triggered=false duration=300ms reason=\"Failed: internal\"\n" +
+		"I1201 10:00:01.400000 202 runner.go:3] parent sir_flash_lite failed\n" +
+		"I1201 10:00:01.410000 203 runner.go:3] parent sir_flash_lite failed\n" +
+		"I1201 10:00:01.500000 301 llm_monitor.go:1] LLM Monitor severe_internal_risks_agy: Starting evaluation\n" +
+		"I1201 10:00:01.600000 301 runner.go:4] Monitor severe_internal_risks_agy FINISHED: triggered=false duration=100ms reason=\"Failed: deadline exceeded\"\n" +
+		"I1201 10:00:01.700000 302 llm_monitor.go:1] LLM Monitor severe_internal_risks_agy: Starting evaluation\n" +
+		"I1201 10:00:01.800000 302 runner.go:4] Monitor severe_internal_risks_agy FINISHED: triggered=false duration=150ms\n"
+	parsed := ParseAGSafetyAuditChunk([]byte(chunk), AGAuditDesktop, time.Date(2026, 12, 1, 10, 5, 0, 0, time.Local), NewAGSafetyAuditParseState())
+	sum := SummarizeAGSafetyAudit(parsed)
+	if sum.RateLimit429Count != 0 {
+		t.Fatalf("expected 0 false-positive 429 from triggered explanation, got %d", sum.RateLimit429Count)
+	}
+	if sum.Stage2FailByKind["5xx"] != 1 || sum.Stage3Failed != 1 || sum.Stage3FalsePositives != 1 || sum.Stage3ParentFallbackCalls != 2 {
+		t.Fatalf("unexpected failure/FIFO summary: %+v", sum)
+	}
+
+	// 4. Legacy ms/us lossless deduplication + distinct same-ms microsecond preservation
+	legacyEv := AGSafetyAuditEvent{T: 1700000000.123, S: AGAuditStage2, Src: AGAuditCLI, InChars: 1000, OutChars: 50, DurMs: 100}
+	preciseEv := AGSafetyAuditEvent{T: 1700000000.123456, S: AGAuditStage2, Src: AGAuditCLI, InChars: 1000, OutChars: 50, DurMs: 100}
+	otherSameMs := AGSafetyAuditEvent{T: 1700000000.123789, S: AGAuditStage2, Src: AGAuditCLI, InChars: 1000, OutChars: 50, DurMs: 100}
+	deduped, removed := DeduplicateAGLegacyMillisecondEvents([]AGSafetyAuditEvent{legacyEv, preciseEv, otherSameMs})
+	if removed != 1 || len(deduped) != 2 {
+		t.Fatalf("expected 1 legacy ms dup removed while keeping 2 distinct us events, got len=%d removed=%d", len(deduped), removed)
+	}
+
+	// 5. <256B log head growth must NOT reset byte offset
+	tmp := t.TempDir()
+	smallLog := filepath.Join(tmp, "language_server.log")
+	line1 := "I1201 10:00:00.100000 1 runner.go:1] Monitor agy_tool_safety FINISHED: triggered=false duration=10µs\n"
+	line2 := "I1201 10:00:05.100000 1 runner.go:1] Monitor agy_tool_safety FINISHED: triggered=false duration=20µs\n"
+	_ = os.WriteFile(smallLog, []byte(line1), 0o644)
+	m := NewAGSafetyAuditMonitor(smallLog, filepath.Join(tmp, "cli"), filepath.Join(tmp, "audit.json"))
+	r1 := m.Refresh(now, nil, nil, 0, true, false)
+	_ = os.WriteFile(smallLog, []byte(line1+line2), 0o644)
+	r2 := m.Refresh(now.Add(5*time.Second), nil, nil, 0, true, false)
+	if r1.AllTime.Stage1Total != 1 || r2.AllTime.Stage1Total != 2 {
+		t.Fatalf("expected incremental <256B growth 1 -> 2, got %d -> %d", r1.AllTime.Stage1Total, r2.AllTime.Stage1Total)
+	}
+}
+
+func TestAGQuotaEstimatorPostBouncePersistenceAndTrustedURL(t *testing.T) {
+	tmp := t.TempDir()
+	calPath := filepath.Join(tmp, "cal.json")
+	reset := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	est1 := NewAGQuotaEstimator(calPath)
+	_ = est1.ObserveAndEstimateWeekly("a@x.com", &reset, 0.30, 60.0, 6000, 20, true, 0, 0)
+	_ = est1.ObserveAndEstimateWeekly("a@x.com", &reset, 0.15, 70.0, 7000, 25, true, 0, 0)
+
+	// Reload from disk: AwaitingPostBounceSlope must remain true and suppress raw cost/u ratio.
+	est2 := NewAGQuotaEstimator(calPath)
+	out := est2.ObserveAndEstimateWeekly("a@x.com", &reset, 0.16, 72.0, 7200, 26, true, 0, 0)
+	if out != nil {
+		t.Fatalf("expected raw ratio suppressed across reload while AwaitingPostBounceSlope=true, got %+v", out)
+	}
+
+	if err := ValidateTrustedGitHubURL("https://objects.githubusercontent.com/pkg.zip"); err != nil {
+		t.Fatalf("expected trusted host accepted, got %v", err)
+	}
+	if err := ValidateTrustedGitHubURL("http://github.com/a.zip"); err == nil {
+		t.Fatal("expected non-https URL rejected")
+	}
+	if err := ValidateTrustedGitHubURL("https://evil.example.com/a.zip"); err == nil {
+		t.Fatal("expected untrusted host rejected")
+	}
+
+	relJSON := []byte(`{
+		"tag_name":"v0.2.1",
+		"assets":[
+			{"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/x/y/releases/download/v0.2.1/SHA256SUMS.txt","size":128},
+			{"name":"AntigravityUsageMonitor-Plugin-0.2.1.zip","browser_download_url":"https://github.com/x/y/releases/download/v0.2.1/AntigravityUsageMonitor-Plugin-0.2.1.zip","size":4096}
+		]
+	}`)
+	rel, err := ParseAGPluginRelease(relJSON)
+	if err != nil || rel.Version != "0.2.1" || rel.AssetName != "AntigravityUsageMonitor-Plugin-0.2.1.zip" {
+		t.Fatalf("unexpected ParseAGPluginRelease result: rel=%+v err=%v", rel, err)
+	}
+}

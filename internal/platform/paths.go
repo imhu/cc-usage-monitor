@@ -166,6 +166,21 @@ func AGCLILogDir(customCLIDir string) string {
 	return filepath.Join(AGCLIConfigDir(customCLIDir), "log")
 }
 
+// AGPluginInstallDir returns ~/.gemini/config/plugins/antigravity-usage-monitor.
+func AGPluginInstallDir() string {
+	return filepath.Join(HomeDir(), ".gemini", "config", "plugins", "antigravity-usage-monitor")
+}
+
+// AGPluginDataDirs returns upstream plugin cache/data directories to clean on full uninstall.
+func AGPluginDataDirs() []string {
+	home := HomeDir()
+	return []string{
+		filepath.Join(home, ".gemini", "antigravity", "plugin_data", "antigravity-usage-monitor"),
+		filepath.Join(home, ".gemini", "antigravity", "plugin-data", "antigravity-usage-monitor"),
+		filepath.Join(home, ".gemini", "antigravity-cli", "plugin_data", "antigravity-usage-monitor"),
+	}
+}
+
 // AGDesktopConfigDir returns %APPDATA%\Antigravity on Windows.
 func AGDesktopConfigDir() string {
 	roaming := strings.TrimSpace(os.Getenv("APPDATA"))

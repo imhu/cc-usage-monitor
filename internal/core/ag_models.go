@@ -32,13 +32,15 @@ func (r AGTranscriptRecord) TotalTokens() int64 {
 }
 
 type AGUsageWindowSummary struct {
-	UncachedInputTokens int64
-	CacheReadTokens     int64
-	OutputTokens        int64
-	RequestCount        int
-	EstimatedCostUSD    float64
-	CacheSavingsUSD     float64
-	UnpricedModels      []string
+	UncachedInputTokens       int64
+	CacheReadTokens           int64
+	OutputTokens              int64
+	RequestCount              int
+	EstimatedCostUSD          float64
+	CacheSavingsUSD           float64
+	UnpricedModels            []string
+	GeminiCostUSD             float64
+	GeminiUncachedInputTokens int64
 }
 
 func (s AGUsageWindowSummary) TotalInputTokens() int64 {

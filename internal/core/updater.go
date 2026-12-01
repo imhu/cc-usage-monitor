@@ -3,11 +3,37 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var trustedGitHubHosts = map[string]bool{
+	"github.com":                     true,
+	"api.github.com":                 true,
+	"objects.githubusercontent.com":  true,
+	"release-assets.githubusercontent.com": true,
+	"codeload.github.com":            true,
+	"releases.githubusercontent.com": true,
+}
+
+// ValidateTrustedGitHubURL verifies rawURL uses HTTPS and resolves to an official GitHub domain.
+func ValidateTrustedGitHubURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("untrusted URL scheme %q (expected https)", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if !trustedGitHubHosts[host] {
+		return fmt.Errorf("untrusted GitHub host %q", host)
+	}
+	return nil
+}
 
 // AppVersion is injected at build time via -ldflags "-X ccmonitor/internal/core.AppVersion=v1.x.y".
 var AppVersion = "dev"

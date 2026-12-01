@@ -41,11 +41,11 @@ func agAuditVisibleSummary(st service.ViewState, tab string) core.AGUsageWindowS
 	}
 }
 
-func agAuditSeverityColor(audit core.AGSafetyAuditWindowSummary, visibleCostUSD float64) ui.Color {
+func agAuditSeverityColor(audit core.AGSafetyAuditWindowSummary, visibleGeminiCostUSD float64) ui.Color {
 	if audit.RateLimit429Count > 0 || audit.Stage3ParentFallbackCalls > 0 {
 		return ColorCritical
 	}
-	share := audit.OverheadShare(visibleCostUSD)
+	share := audit.OverheadShare(visibleGeminiCostUSD)
 	if share >= 0.45 {
 		return ColorCritical
 	}
@@ -58,17 +58,17 @@ func agAuditSeverityColor(audit core.AGSafetyAuditWindowSummary, visibleCostUSD 
 	return ColorAGSafeGreen
 }
 
-func formatAGAuditMultiplier(audit core.AGSafetyAuditWindowSummary, visibleCostUSD float64) string {
+func formatAGAuditMultiplier(audit core.AGSafetyAuditWindowSummary, visibleGeminiCostUSD float64, money core.MoneyFormat) string {
 	if !audit.HasCloudOverhead() || audit.EstimatedCostUSD <= 1e-6 {
 		return "1.00×"
 	}
-	if mult, ok := audit.BurnMultiplier(visibleCostUSD); ok {
+	if mult, ok := audit.BurnMultiplier(visibleGeminiCostUSD); ok {
 		if mult >= 10 {
 			return fmt.Sprintf("%.1f×", mult)
 		}
 		return fmt.Sprintf("%.2f×", mult)
 	}
-	return fmt.Sprintf("S3 %d", audit.Stage3Calls)
+	return "+" + money.Compact(audit.EstimatedCostUSD)
 }
 
 func compactAuditChars(n int) string {
@@ -76,16 +76,46 @@ func compactAuditChars(n int) string {
 		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
 	}
 	if n >= 1_000 {
-		return fmt.Sprintf("%.1fk", float64(n)/1_000.0)
+		return fmt.Sprintf("%.0fk", float64(n)/1_000.0)
 	}
 	return fmt.Sprintf("%d", n)
 }
 
-func formatAuditDuration(sec float64) string {
+func formatAuditDuration(sec float64, zh bool) string {
 	if sec < 60 {
+		if zh {
+			return fmt.Sprintf("%.0f 秒", sec)
+		}
 		return fmt.Sprintf("%.0fs", sec)
 	}
+	if zh {
+		return fmt.Sprintf("%.1f 分", sec/60.0)
+	}
 	return fmt.Sprintf("%.1fm", sec/60.0)
+}
+
+func formatAGAuditFailureBreakdown(byKind map[string]int, zh bool) string {
+	type item struct {
+		key string
+		cn  string
+		en  string
+	}
+	ordered := []item{
+		{"429", "429", "429"},
+		{"5xx", "5xx", "5xx"},
+		{"4xx", "4xx", "4xx"},
+		{"timeout", "超时", "timeout"},
+		{"unmarshal", "解析", "unmarshal"},
+		{"canceled", "取消", "canceled"},
+		{"other", "其他", "other"},
+	}
+	var parts []string
+	for _, it := range ordered {
+		if n := byKind[it.key]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", tr(zh, it.cn, it.en), n))
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.ViewState, _ time.Time, zh bool) {
@@ -95,11 +125,12 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 	}
 	audit := st.AG.SafetyAudit.WindowForTab(tab)
 	visible := agAuditVisibleSummary(st, tab)
+	visibleGeminiCost := visible.GeminiCostUSD
 	isSimple := st.Prefs.AGSafetyAuditDisplay == core.DisplayCompact
 	collapsed := st.Prefs.AGCollapsedSafetyAudit || isSimple
-	sevCol := agAuditSeverityColor(audit, visible.EstimatedCostUSD)
+	sevCol := agAuditSeverityColor(audit, visibleGeminiCost)
 	money := core.NewMoneyFormatWithRates(st.Prefs.Currency, st.FXRates)
-	tipText := agAuditDetailTooltip(audit, visible, st.AG.OfficialReport, tab, money, zh)
+	tipText := agAuditDetailTooltip(audit, visible, st.AG.OfficialReport, st.AG.SafetyAudit, tab, money, zh)
 
 	vPad := float32(10)
 	if collapsed {
@@ -107,7 +138,6 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 	}
 
 	ui.Column(c).FillWidth().Padding(vPad, 0).Gap(8).Children(func() {
-		// Header: collapsible title + inline summary + [5h | 今日 | 本周] capsule switcher
 		ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Gap(6).Children(func() {
 			chev := IconChevDn
 			if collapsed {
@@ -139,7 +169,7 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 						ui.Text(c, "1.00×").FontSize(10.5).FontWeight(500).TextColor(ColorAGSafeGreen).FontFeatures("tnum").SingleLine()
 					} else {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(sevCol)
-						ui.Text(c, formatAGAuditMultiplier(audit, visible.EstimatedCostUSD)).
+						ui.Text(c, formatAGAuditMultiplier(audit, visibleGeminiCost, money)).
 							FontSize(10.5).FontWeight(600).TextColor(sevCol).FontFeatures("tnum").SingleLine()
 						ui.Text(c, "·").FontSize(10).TextColor(ColorQuaternary).SingleLine()
 						if audit.RateLimit429Count > 0 {
@@ -175,7 +205,7 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 		if !audit.HasCloudOverhead() {
 			empty := ui.Row(c.Key("ag-audit-empty")).FillWidth().AlignItems(ui.Center).Tooltip(tipText)
 			empty.Children(func() {
-				ui.Text(c, tr(zh, "当前窗口无后台安全审查消耗", "No background safety audit burn in this window")).
+				ui.Text(c, tr(zh, "当前窗口无后台审查消耗", "No safety audit burn in this window")).
 					FontSize(11).TextColor(ColorTertiary).SingleLine()
 				ui.Spacer(c)
 				ui.Text(c, "1.00×").FontSize(11).FontWeight(500).TextColor(ColorAGSafeGreen).FontFeatures("tnum").SingleLine()
@@ -183,25 +213,32 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 			return
 		}
 
-		share := audit.OverheadShare(visible.EstimatedCostUSD)
+		share := audit.OverheadShare(visibleGeminiCost)
 		sharePctInt := int(math.Round(share * 100.0))
-		multText := formatAGAuditMultiplier(audit, visible.EstimatedCostUSD)
+		multText := formatAGAuditMultiplier(audit, visibleGeminiCost, money)
 		costStr := "+" + money.Format(audit.EstimatedCostUSD)
 
 		var leftFoot string
 		if audit.Stage3Calls > 0 {
-			fpInt := int(math.Round(audit.Stage3FalsePositiveRate() * 100.0))
+			fpText := "--"
+			if audit.Stage3CompletedCalls() > 0 {
+				fpText = fmt.Sprintf("%d%%", int(math.Round(audit.Stage3FalsePositiveRate()*100.0)))
+			}
+			failSuffix := ""
+			if audit.Stage3Failed > 0 {
+				failSuffix = fmt.Sprintf(" (%d err)", audit.Stage3Failed)
+				if zh {
+					failSuffix = fmt.Sprintf("（失败 %d）", audit.Stage3Failed)
+				}
+			}
 			avgStr := compactAuditChars(audit.Stage3AverageChars())
 			if zh {
-				leftFoot = fmt.Sprintf("S3 %d次 · 误报 %d%% · 均 %s", audit.Stage3Calls, fpInt, avgStr)
+				leftFoot = fmt.Sprintf("S3 %d次 · 误报 %s%s · 均 %s", audit.Stage3Calls, fpText, failSuffix, avgStr)
 			} else {
-				leftFoot = fmt.Sprintf("S3 %d · %d%% FP · avg %s", audit.Stage3Calls, fpInt, avgStr)
+				leftFoot = fmt.Sprintf("S3 %d · %s FP%s · avg %s", audit.Stage3Calls, fpText, failSuffix, avgStr)
 			}
 		} else {
-			avgS2 := "0"
-			if audit.Stage2Calls > 0 {
-				avgS2 = compactAuditChars(audit.Stage2InputChars / audit.Stage2Calls)
-			}
+			avgS2 := compactAuditChars(audit.Stage2AverageChars())
 			if zh {
 				leftFoot = fmt.Sprintf("S2 预检 %d次 · 均 %s", audit.Stage2Calls, avgS2)
 			} else {
@@ -252,7 +289,7 @@ func (m *PopoverModel) renderAGSafetyAuditSection(c *ui.Context, st service.View
 					ui.Text(c, agAuditAlertLineText(audit, zh)).FontSize(10.5).FontWeight(500).TextColor(ColorCritical).SingleLine()
 					ui.Spacer(c)
 					if sec := audit.TotalBlockedSeconds(); sec >= 1 {
-						ui.Text(c, formatAuditDuration(sec)).FontSize(10.5).TextColor(ColorCritical.Alpha(0.85)).FontFeatures("tnum").SingleLine()
+						ui.Text(c, formatAuditDuration(sec, zh)).FontSize(10.5).TextColor(ColorCritical.Alpha(0.85)).FontFeatures("tnum").SingleLine()
 					}
 				})
 			}
@@ -339,10 +376,51 @@ func agAuditAlertLineText(audit core.AGSafetyAuditWindowSummary, zh bool) string
 	return strings.Join(parts, " · ")
 }
 
+func agAuditQuotaDrainLine(tab string, audit core.AGSafetyAuditWindowSummary, visibleGeminiCost float64, official core.AGOfficialQuotaReport, zh bool) string {
+	totalShare := audit.OverheadShare(visibleGeminiCost)
+	if totalShare <= 0.005 {
+		return ""
+	}
+	s3Share := audit.Stage3OverheadShare(visibleGeminiCost)
+	var bucket *core.AGQuotaBucketEval
+	isWeekly := false
+	switch tab {
+	case "5h":
+		bucket = official.PrimaryFiveHour
+	case "week":
+		bucket = official.PrimaryWeekly
+		isWeekly = true
+	default:
+		return ""
+	}
+	if bucket == nil || bucket.IsResetElapsed || bucket.UsedFraction <= 0 {
+		return ""
+	}
+	usedPct := bucket.UsedFraction * 100.0
+	upperPct := usedPct * totalShare
+	lowerPct := usedPct * max(0.0, s3Share)
+	var suffix string
+	if isWeekly {
+		suffix = tr(zh, fmt.Sprintf("（本周已用 %.1f%%）", usedPct), fmt.Sprintf(" (of %.1f%% weekly)", usedPct))
+	} else {
+		suffix = tr(zh, fmt.Sprintf("（占已用 %.1f%%）", usedPct), fmt.Sprintf(" (of %.1f%% used)", usedPct))
+	}
+	if lowerPct >= 0.05 && (upperPct-lowerPct) >= 0.1 {
+		return tr(zh,
+			fmt.Sprintf("约 %.1f%%–%.1f%%%s", lowerPct, upperPct, suffix),
+			fmt.Sprintf("~%.1f%%–%.1f%%%s", lowerPct, upperPct, suffix))
+	}
+	if lowerPct < 0.05 {
+		return fmt.Sprintf("≤%.1f%%%s", upperPct, suffix)
+	}
+	return tr(zh, fmt.Sprintf("约 %.1f%%%s", upperPct, suffix), fmt.Sprintf("~%.1f%%%s", upperPct, suffix))
+}
+
 func agAuditDetailTooltip(
 	audit core.AGSafetyAuditWindowSummary,
 	visible core.AGUsageWindowSummary,
 	official core.AGOfficialQuotaReport,
+	report core.AGSafetyAuditReport,
 	tab string,
 	money core.MoneyFormat,
 	zh bool,
@@ -357,8 +435,8 @@ func agAuditDetailTooltip(
 		winName = tr(zh, "今日", "Today")
 	}
 
-	multText := formatAGAuditMultiplier(audit, visible.EstimatedCostUSD)
-	share := audit.OverheadShare(visible.EstimatedCostUSD)
+	visibleGeminiCost := visible.GeminiCostUSD
+	multText := formatAGAuditMultiplier(audit, visibleGeminiCost, money)
 	lines := []string{
 		tr(zh, "后台安全审查额外损耗", "Background Safety Audit Overhead") + " · " + winName,
 	}
@@ -367,31 +445,28 @@ func agAuditDetailTooltip(
 			tr(zh, "额外 API 等效费用", "Extra API-equiv. cost"),
 			money.Format(audit.EstimatedCostUSD), multText))
 	} else {
-		lines = append(lines, tr(zh, "额外 API 等效费用: $0.00 (1.00×)", "Extra API-equiv. cost: $0.00 (1.00×)"))
+		lines = append(lines, fmt.Sprintf("%s: %s (1.00×)",
+			tr(zh, "额外 API 等效费用", "Extra API-equiv. cost"),
+			money.Format(0)))
 	}
 
-	if audit.HasCloudOverhead() && share > 0 {
-		var bucket *core.AGQuotaBucketEval
-		if tab == "5h" {
-			bucket = official.PrimaryFiveHour
-		} else if tab == "week" {
-			bucket = official.PrimaryWeekly
-		}
-		if bucket != nil && !bucket.IsResetElapsed && bucket.UsedFraction >= 0.01 {
-			hiddenPct := max(1, int(math.Round(bucket.UsedFraction*100.0*share)))
-			lines = append(lines, tr(zh,
-				fmt.Sprintf("估算多消耗配额: ~%d%%（占总耗 %d%%）", hiddenPct, int(math.Round(share*100))),
-				fmt.Sprintf("Est. quota drain: ~%d%% (%d%% of burn)", hiddenPct, int(math.Round(share*100)))))
+	if audit.HasCloudOverhead() {
+		if drain := agAuditQuotaDrainLine(tab, audit, visibleGeminiCost, official, zh); drain != "" {
+			lines = append(lines, tr(zh, "估算多消耗配额: ", "Est. quota drain: ")+drain)
 		}
 	}
 
 	fpPct := "--"
-	if audit.Stage3Calls > 0 {
+	if audit.Stage3CompletedCalls() > 0 {
 		fpPct = fmt.Sprintf("%d%%", int(math.Round(audit.Stage3FalsePositiveRate()*100.0)))
 	}
+	s3FailSuffix := ""
+	if audit.Stage3Failed > 0 {
+		s3FailSuffix = tr(zh, fmt.Sprintf("（失败 %d）", audit.Stage3Failed), fmt.Sprintf(" (%d err)", audit.Stage3Failed))
+	}
 	lines = append(lines, tr(zh,
-		fmt.Sprintf("S3 深度复审: %d 次 · 误报 %s", audit.Stage3Calls, fpPct),
-		fmt.Sprintf("Stage 3 deep audit: %d · %s FP", audit.Stage3Calls, fpPct)))
+		fmt.Sprintf("S3 深度复审: %d 次 · 误报 %s%s", audit.Stage3Calls, fpPct, s3FailSuffix),
+		fmt.Sprintf("Stage 3 deep audit: %d · %s FP%s", audit.Stage3Calls, fpPct, s3FailSuffix)))
 	if audit.Stage3Calls > 0 {
 		lines = append(lines, tr(zh,
 			fmt.Sprintf("S3 均长 / 总字符: %s / %s", compactAuditChars(audit.Stage3AverageChars()), compactAuditChars(audit.Stage3InputChars)),
@@ -400,12 +475,21 @@ func agAuditDetailTooltip(
 	lines = append(lines, tr(zh,
 		fmt.Sprintf("S2 云端预检: %d 次 · %s", audit.Stage2Calls, compactAuditChars(audit.Stage2InputChars)),
 		fmt.Sprintf("Stage 2 pre-check: %d · %s", audit.Stage2Calls, compactAuditChars(audit.Stage2InputChars))))
-	lines = append(lines, tr(zh,
-		fmt.Sprintf("429 / 强制降级: %d / %d 次", audit.RateLimit429Count, audit.Stage3ParentFallbackCalls),
-		fmt.Sprintf("429 / forced fallback: %d / %d", audit.RateLimit429Count, audit.Stage3ParentFallbackCalls)))
+	if audit.Stage1Total > 0 || audit.Stage1Triggered > 0 {
+		lines = append(lines, tr(zh,
+			fmt.Sprintf("S1 规则命中: %d / %d 次", audit.Stage1Triggered, audit.Stage1Total),
+			fmt.Sprintf("Stage 1 triggered: %d / %d", audit.Stage1Triggered, audit.Stage1Total)))
+	}
+	s2FailBase := tr(zh,
+		fmt.Sprintf("%d / %d 次", audit.Stage2Failed, audit.Stage3ParentFallbackCalls),
+		fmt.Sprintf("%d / %d", audit.Stage2Failed, audit.Stage3ParentFallbackCalls))
+	if bd := formatAGAuditFailureBreakdown(audit.Stage2FailByKind, zh); bd != "" {
+		s2FailBase += " (" + bd + ")"
+	}
+	lines = append(lines, tr(zh, "S2 失败 / 强制升级 S3: ", "S2 failures / forced S3: ")+s2FailBase)
 
 	hiddenTokStr := "~" + core.FormatMagnitude(int64(audit.EstimatedInputTokens()), zh)
-	if ratio, ok := audit.UncachedInputRatio(visible.UncachedInputTokens); ok {
+	if ratio, ok := audit.UncachedInputRatio(visible.GeminiUncachedInputTokens); ok && ratio >= 0.05 {
 		lines = append(lines, tr(zh,
 			fmt.Sprintf("隐藏未缓存输入: %s tok（%.1f× 主对话新增）", hiddenTokStr, ratio),
 			fmt.Sprintf("Hidden uncached input: %s tok (%.1f× visible new)", hiddenTokStr, ratio)))
@@ -414,7 +498,12 @@ func agAuditDetailTooltip(
 	}
 
 	if audit.TotalBlockedSeconds() > 0 {
-		lines = append(lines, tr(zh, "累计审查等待: ", "Blocked wait time: ")+formatAuditDuration(audit.TotalBlockedSeconds()))
+		lines = append(lines, tr(zh, "累计阻塞等待: ", "Blocked latency: ")+formatAuditDuration(audit.TotalBlockedSeconds(), zh))
+	}
+	if report.LastStage3At != nil && report.LastStage3Chars > 0 {
+		lines = append(lines, tr(zh,
+			fmt.Sprintf("最近 S3: %s · %s", core.FormatRelative(*report.LastStage3At, time.Now(), zh), compactAuditChars(report.LastStage3Chars)),
+			fmt.Sprintf("Latest S3: %s · %s", core.FormatRelative(*report.LastStage3At, time.Now(), zh), compactAuditChars(report.LastStage3Chars))))
 	}
 	if len(audit.TopStage1Reasons) > 0 {
 		r := audit.TopStage1Reasons[0]
@@ -422,5 +511,8 @@ func agAuditDetailTooltip(
 			fmt.Sprintf("主要 Stage 1 触发: %s (%d)", r.Reason, r.Count),
 			fmt.Sprintf("Top S1 trigger: %s (%d)", r.Reason, r.Count)))
 	}
+	lines = append(lines, tr(zh,
+		"按 ~3.0 字/token 估算（S2 含 12K rubric）；S3 与主模型共享 Gemini 桶，S2 归属未证实故给出配额区间。",
+		"Estimated at ~3.0 chars/tok (+12K S2 rubric). S3 shares the Gemini quota bucket; S2 billing is unconfirmed, so quota drain is a range."))
 	return strings.Join(lines, "\n")
 }

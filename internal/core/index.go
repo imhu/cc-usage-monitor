@@ -102,6 +102,13 @@ func (idx *UsageIndex) rebuildMaps() {
 	}
 }
 
+func isSubagentJSONLPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(filepath.ToSlash(path)), "/subagents/")
+}
+
 func (idx *UsageIndex) ingestEvents(events []ParsedEvent, filePath string) (recordsChanged bool, timingsChanged bool) {
 	if idx.Starts == nil {
 		idx.Starts = map[string]RequestStart{}
@@ -109,15 +116,20 @@ func (idx *UsageIndex) ingestEvents(events []ParsedEvent, filePath string) (reco
 	if idx.Pending == nil {
 		idx.Pending = map[string]RequestStart{}
 	}
+	sidechainFile := isSubagentJSONLPath(filePath)
 	for _, ev := range events {
 		switch ev.Kind {
 		case EventRequestStarted:
-			idx.Starts[ev.Start.ID] = ev.Start
+			start := ev.Start
+			if sidechainFile {
+				start.IsSidechain = true
+			}
+			idx.Starts[start.ID] = start
 			pendingKey := filePath
 			if pendingKey == "" {
-				pendingKey = ev.Start.ID
+				pendingKey = start.ID
 			}
-			idx.Pending[pendingKey] = ev.Start
+			idx.Pending[pendingKey] = start
 			timingsChanged = true
 		case EventRequestEnded:
 			if filePath != "" {
@@ -128,6 +140,9 @@ func (idx *UsageIndex) ingestEvents(events []ParsedEvent, filePath string) (reco
 			}
 		case EventUsage:
 			u := ev.Usage
+			if sidechainFile {
+				u.IsSidechain = true
+			}
 			mi := idx.internModel(u.Model)
 			rec := UsageRecord{
 				Key:         u.Key,
@@ -381,9 +396,11 @@ func (idx *UsageIndex) SpeedLog() SpeedLog {
 			modelName = ModelInfoFor(p.Model).DisplayName
 		}
 		waiting = append(waiting, PendingRequest{
-			ID:    p.ID,
-			Model: modelName,
-			Start: p.Time,
+			ID:          p.ID,
+			Model:       modelName,
+			Start:       p.Time,
+			IsFast:      p.IsFast,
+			IsSidechain: p.IsSidechain,
 		})
 	}
 	sort.Slice(waiting, func(i, j int) bool {

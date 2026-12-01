@@ -135,6 +135,8 @@ func (s *Store) SetDemoState() {
 			{ID: "p3", Model: "Opus 5.5", Start: nowSec - 3},
 		},
 	}
+	s.speedDefaultID = s.speedLog.LatestActiveModelID(nowSec)
+	s.speedModelID = ""
 
 	s.setDemoAntigravityLocked(now)
 }
@@ -275,22 +277,27 @@ func (s *Store) setDemoAntigravityLocked(now time.Time) {
 		Today: core.AGUsageWindowSummary{
 			UncachedInputTokens: 2_600_000, CacheReadTokens: 14_800_000, OutputTokens: 640_000,
 			RequestCount: 112, EstimatedCostUSD: 33.40, CacheSavingsUSD: 27.30,
+			GeminiCostUSD: 22.80, GeminiUncachedInputTokens: 1_750_000,
 		},
 		FiveHour: core.AGUsageWindowSummary{
 			UncachedInputTokens: 1_200_000, CacheReadTokens: 7_400_000, OutputTokens: 310_000,
 			RequestCount: 54, EstimatedCostUSD: 16.20, CacheSavingsUSD: 13.80,
+			GeminiCostUSD: 11.40, GeminiUncachedInputTokens: 820_000,
 		},
 		Week: core.AGUsageWindowSummary{
 			UncachedInputTokens: 14_200_000, CacheReadTokens: 71_500_000, OutputTokens: 3_420_000,
 			RequestCount: 612, EstimatedCostUSD: 186.20, CacheSavingsUSD: 152.80,
+			GeminiCostUSD: 126.40, GeminiUncachedInputTokens: 9_600_000,
 		},
 		Month: core.AGUsageWindowSummary{
 			UncachedInputTokens: 54_000_000, CacheReadTokens: 290_000_000, OutputTokens: 12_500_000,
 			RequestCount: 2340, EstimatedCostUSD: 712.50, CacheSavingsUSD: 584.20,
+			GeminiCostUSD: 482.10, GeminiUncachedInputTokens: 36_500_000,
 		},
 		AllTime: core.AGUsageWindowSummary{
 			UncachedInputTokens: 96_400_000, CacheReadTokens: 520_000_000, OutputTokens: 22_800_000,
 			RequestCount: 4210, EstimatedCostUSD: 1284.60, CacheSavingsUSD: 1042.10,
+			GeminiCostUSD: 868.40, GeminiUncachedInputTokens: 64_000_000,
 		},
 		EarliestRecordDate: &earliest,
 		WeekPeriod: &core.AGBillingPeriodInfo{

@@ -861,11 +861,11 @@ func (m *SettingsModel) renderAGMenuBarSettings(c *ui.Context, st service.ViewSt
 	vAudit := "1.0×"
 	cAudit := ColorAGSafeGreen
 	if todayAudit := st.AG.SafetyAudit.Today; todayAudit.HasCloudOverhead() {
-		vAudit = formatAGAuditMultiplier(todayAudit, local.Today.EstimatedCostUSD)
+		vAudit = formatAGAuditMultiplier(todayAudit, local.Today.GeminiCostUSD, money)
 		if todayAudit.RateLimit429Count > 0 {
 			vAudit = "429!"
 		}
-		cAudit = agAuditSeverityColor(todayAudit, local.Today.EstimatedCostUSD)
+		cAudit = agAuditSeverityColor(todayAudit, local.Today.GeminiCostUSD)
 	}
 
 	settingsRow(c, tr(zh, "运行中 Agent 指示", "Running agent indicator"),
@@ -1403,6 +1403,10 @@ func (m *SettingsModel) renderGeneralTab(c *ui.Context, st service.ViewState, zh
 
 	Hairline(c)
 
+	m.renderAGPluginSection(c, st, zh)
+
+	Hairline(c)
+
 	ui.Column(c).FillWidth().Padding(8, 0).Gap(4).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ClaudeLogo(c, 16, ColorAccent)
@@ -1596,4 +1600,125 @@ func (m *SettingsModel) renderUpdateSection(c *ui.Context, st service.ViewState,
 			})
 		})
 	}
+}
+
+func (m *SettingsModel) renderAGPluginSection(c *ui.Context, st service.ViewState, zh bool) {
+	pl := st.AGPlugin
+	busy := pl.Status == service.AGPluginChecking ||
+		pl.Status == service.AGPluginDownloading ||
+		pl.Status == service.AGPluginVerifying ||
+		pl.Status == service.AGPluginInstalling ||
+		pl.Status == service.AGPluginUninstalling
+
+	settingsGroupTitle(c, tr(zh, "Antigravity 2.0 侧边栏插件", "Antigravity 2.0 Sidebar Plugin"))
+
+	ui.Column(c.Key("ag-plugin-card")).FillWidth().Padding(12).Radius(10).Gap(9).
+		Background(ColorHover).Border(1, ColorDivider).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, tr(zh, "上游跨平台 MCP App 扩展", "Upstream MCP App Extension")).
+				FontSize(13).FontWeight(600).TextColor(ColorText).SingleLine()
+			if pl.Installed {
+				verLbl := "v" + strings.TrimPrefix(pl.InstalledVersion, "v")
+				if strings.TrimSpace(pl.InstalledVersion) == "" {
+					verLbl = tr(zh, "已安装", "Installed")
+				}
+				Chip(c, tr(zh, "已安装 ", "Installed ")+verLbl, ColorAGSafeGreen)
+			} else {
+				Chip(c, tr(zh, "未安装", "Not installed"), ColorTertiary)
+			}
+			ui.Spacer(c)
+			if pl.NodeAvailable {
+				nodeCol := ColorAGSafeGreen
+				if pl.NodeMajor > 0 && pl.NodeMajor < 20 {
+					nodeCol = ColorWarning
+				}
+				Chip(c, "Node "+pl.NodeVersion, nodeCol)
+			} else {
+				Chip(c, tr(zh, "未检测到 Node 20+", "Node 20+ missing"), ColorWarning)
+			}
+		})
+
+		ui.Text(c, tr(zh,
+			"来自 cassianpan/antigravity-usage-monitor 的官方跨平台插件（需 Node.js 20+）：直接嵌入 Antigravity IDE 侧边栏查看当前会话三项拆解与全屏双栏看板。",
+			"Official cross-platform plugin from cassianpan/antigravity-usage-monitor (requires Node.js 20+) adding live session breakdown & dashboard inside Antigravity IDE.")).
+			FontSize(11).TextColor(ColorTertiary)
+
+		statusLine := ""
+		statusCol := ColorSecondary
+		switch pl.Status {
+		case service.AGPluginChecking:
+			statusLine = tr(zh, "正在从 GitHub 获取最新插件包…", "Checking latest plugin release on GitHub…")
+		case service.AGPluginDownloading:
+			statusLine = tr(zh, "正在下载 AntigravityUsageMonitor-Plugin zip…", "Downloading plugin archive…")
+		case service.AGPluginVerifying:
+			statusLine = tr(zh, "正在校验 SHA256SUMS.txt 摘要…", "Verifying SHA256SUMS.txt…")
+		case service.AGPluginInstalling:
+			statusLine = tr(zh, "正在安全解压并原子安装到插件目录…", "Extracting & installing plugin…")
+		case service.AGPluginUninstalling:
+			statusLine = tr(zh, "正在清理插件目录与缓存…", "Removing plugin and cache…")
+		case service.AGPluginError:
+			statusLine = pl.Message
+			statusCol = ColorCritical
+		case service.AGPluginDone:
+			statusLine = pl.Message
+			statusCol = ColorAGSafeGreen
+		}
+		if statusLine != "" {
+			ui.Text(c, statusLine).FontSize(11).TextColor(statusCol)
+		}
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			installLbl := tr(zh, "一键安装插件", "Install Plugin")
+			if pl.HasUpdate {
+				installLbl = tr(zh, "更新插件", "Update Plugin")
+			} else if pl.Installed {
+				installLbl = tr(zh, "检查/更新插件", "Check / Update")
+			}
+			instBtn := ui.Row(c.Key("btn-ag-pl-inst")).Height(28).Padding(0, 12).Radius(7).Center().
+				Background(ColorAGAccent)
+			if !busy {
+				instBtn.Cursor(ui.CursorPointer)
+				if instBtn.Clicked() {
+					m.Store.InstallOrUpdateAGPlugin()
+				}
+			} else {
+				instBtn.Opacity(0.55)
+			}
+			instBtn.Children(func() {
+				ui.Text(c, installLbl).FontSize(11.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+			})
+
+			if pl.Installed {
+				unBtn := ui.Row(c.Key("btn-ag-pl-un")).Height(28).Padding(0, 10).Radius(7).Center().
+					Background(ColorCritical.Alpha(0.16))
+				if !busy {
+					unBtn.Cursor(ui.CursorPointer)
+					if unBtn.Clicked() {
+						m.Store.UninstallAGPlugin()
+					}
+				} else {
+					unBtn.Opacity(0.55)
+				}
+				unBtn.Children(func() {
+					ui.Text(c, tr(zh, "卸载", "Uninstall")).FontSize(11.5).FontWeight(500).TextColor(ColorCritical).SingleLine()
+				})
+			}
+
+			ui.Spacer(c)
+
+			dlBtn := ui.Row(c.Key("btn-ag-pl-dl")).Height(28).Padding(0, 10).Radius(7).Center().
+				Background(ColorPillSel).Cursor(ui.CursorPointer)
+			if dlBtn.Clicked() && m.Actions.OpenURL != nil {
+				m.Actions.OpenURL(core.AGPluginReleasesURL)
+			}
+			dlBtn.Children(func() {
+				ui.Text(c, tr(zh, "手动下载", "Manual Download")).FontSize(11.5).TextColor(ColorText).SingleLine()
+			})
+		})
+
+		ui.Text(c, tr(zh,
+			`手动目录：%USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\（解压后按 Ctrl+R 重载 Antigravity）`,
+			`Install path: %USERPROFILE%\.gemini\config\plugins\antigravity-usage-monitor\ (press Ctrl+R in Antigravity to reload)`)).
+			FontSize(10.5).TextColor(ColorTertiary)
+	})
 }

@@ -55,9 +55,11 @@ func (r TimedRequest) Rate() float64 {
 }
 
 type PendingRequest struct {
-	ID    string
-	Model string
-	Start float64
+	ID          string
+	Model       string
+	Start       float64
+	IsFast      bool
+	IsSidechain bool
 }
 
 type ModelSpeed struct {
@@ -113,10 +115,20 @@ func (l SpeedLog) Models(now float64) []ModelSpeed {
 		if p.Start > now || now-p.Start >= SpeedPendingLimit || p.Model == "" {
 			continue
 		}
-		g := groups[p.Model]
+		id, isFast := p.Model, p.IsFast
+		if p.IsFast {
+			id = p.Model + "|fast"
+		} else if fastGrp := groups[p.Model+"|fast"]; fastGrp != nil {
+			regGrp := groups[p.Model]
+			if regGrp == nil || (len(fastGrp.Requests) > 0 && (len(regGrp.Requests) == 0 || fastGrp.Requests[len(fastGrp.Requests)-1].End > regGrp.Requests[len(regGrp.Requests)-1].End)) {
+				id = p.Model + "|fast"
+				isFast = true
+			}
+		}
+		g := groups[id]
 		if g == nil {
-			g = &ModelSpeed{Model: p.Model}
-			groups[p.Model] = g
+			g = &ModelSpeed{Model: p.Model, IsFast: isFast}
+			groups[id] = g
 		}
 		g.Pending = append(g.Pending, p)
 	}
@@ -144,6 +156,53 @@ func (l SpeedLog) Models(now float64) []ModelSpeed {
 		out[i] = item.m
 	}
 	return out
+}
+
+// LatestActiveModel returns the model most recently active in the SpeedLog slice,
+// preferring main-session (non-sidechain) completed/pending requests over sidechain subagents.
+func LatestActiveModel(models []ModelSpeed) *ModelSpeed {
+	if len(models) == 0 {
+		return nil
+	}
+	bestMainIdx := -1
+	bestMainTime := -1.0
+	bestAnyIdx := -1
+	bestAnyTime := -1.0
+
+	consider := func(i int, t float64, sidechain bool) {
+		if t > bestAnyTime {
+			bestAnyTime = t
+			bestAnyIdx = i
+		}
+		if !sidechain && t > bestMainTime {
+			bestMainTime = t
+			bestMainIdx = i
+		}
+	}
+
+	for i, m := range models {
+		for _, r := range m.Requests {
+			consider(i, r.End, r.IsSidechain)
+		}
+		for _, p := range m.Pending {
+			consider(i, p.Start, p.IsSidechain)
+		}
+	}
+	if bestMainIdx >= 0 {
+		return &models[bestMainIdx]
+	}
+	if bestAnyIdx >= 0 {
+		return &models[bestAnyIdx]
+	}
+	return &models[0]
+}
+
+// LatestActiveModelID returns the ID of the most recently active model at now, or "".
+func (l SpeedLog) LatestActiveModelID(now float64) string {
+	if m := LatestActiveModel(l.Models(now)); m != nil {
+		return m.ID()
+	}
+	return ""
 }
 
 type SpeedRate struct {

@@ -359,22 +359,22 @@ func TestStoreMidweekResetDetectionAndPersistence(t *testing.T) {
 	s.mu.Unlock()
 }
 
-func TestStickySpeedDefaultAndCycle(t *testing.T) {
+func TestAutoSwitchSpeedModelAndManualCycle(t *testing.T) {
 	tmp := t.TempDir()
 	projDir := filepath.Join(tmp, "projects")
-	if err := os.MkdirAll(projDir, 0o755); err != nil {
+	subDir := filepath.Join(projDir, "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	t0 := now.Add(-2 * time.Minute)
+	t0 := now.Add(-3 * time.Minute)
 	sessionFile := filepath.Join(projDir, "s1.jsonl")
+	subagentFile := filepath.Join(subDir, "agent-1.jsonl")
 
-	// Start with Opus 5.5 having more output (1000 tokens) than Haiku 4.5 (200 tokens).
+	// 1. Start with Opus 5.5 in main session (1000 tokens).
 	part1 := `{"type":"api-request","id":"r1","timestamp":"` + t0.Format(time.RFC3339) + `","params":{"model":"claude-opus-5-5"}}` + "\n" +
-		`{"type":"assistant","timestamp":"` + t0.Add(10*time.Second).Format(time.RFC3339) + `","requestId":"req1","requestRef":"r1","sessionId":"s1","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1000}}}` + "\n" +
-		`{"type":"api-request","id":"r2","timestamp":"` + t0.Add(15*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-haiku-4-5"}}` + "\n" +
-		`{"type":"assistant","timestamp":"` + t0.Add(17*time.Second).Format(time.RFC3339) + `","requestId":"req2","requestRef":"r2","sessionId":"s1","message":{"id":"m2","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":200}}}` + "\n"
+		`{"type":"assistant","timestamp":"` + t0.Add(10*time.Second).Format(time.RFC3339) + `","requestId":"req1","requestRef":"r1","sessionId":"s1","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1000}}}` + "\n"
 	if err := os.WriteFile(sessionFile, []byte(part1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -393,16 +393,12 @@ func TestStickySpeedDefaultAndCycle(t *testing.T) {
 	st := s.ViewState()
 	nowSec := float64(now.Unix()) + float64(now.Nanosecond())/1e9
 	models := st.SpeedLog.Models(nowSec)
-	if len(models) != 2 {
-		t.Fatalf("expected 2 speed models, got %+v", models)
-	}
 	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Opus 5.5" {
-		t.Fatalf("expected initial sticky default Opus 5.5, got %+v", active)
+		t.Fatalf("expected initial active model Opus 5.5, got %+v", active)
 	}
 
-	// Now Haiku 4.5 outputs 3000 tokens (exceeding Opus 5.5's 1000) -> sticky default must STAY on Opus 5.5!
-	part2 := part1 + `{"type":"api-request","id":"r3","timestamp":"` + t0.Add(30*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-haiku-4-5"}}` + "\n" +
-		`{"type":"assistant","timestamp":"` + t0.Add(40*time.Second).Format(time.RFC3339) + `","requestId":"req3","requestRef":"r3","sessionId":"s1","message":{"id":"m3","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":3000}}}` + "\n"
+	// 2a. User switches main session to Sonnet 4.6 -> even while pending, speed auto-switches to Sonnet 4.6.
+	part2 := part1 + `{"type":"api-request","id":"r2","timestamp":"` + t0.Add(20*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-sonnet-4-6"}}` + "\n"
 	if err := os.WriteFile(sessionFile, []byte(part2), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -410,18 +406,107 @@ func TestStickySpeedDefaultAndCycle(t *testing.T) {
 
 	st = s.ViewState()
 	models = st.SpeedLog.Models(nowSec)
-	if models[0].ID() != "Haiku 4.5" {
-		t.Fatalf("expected Haiku 4.5 ranked first by output, got %+v", models)
-	}
-	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Opus 5.5" {
-		t.Fatalf("expected sticky default to stay on Opus 5.5 even when Haiku leads, got %+v", active)
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Sonnet 4.6" {
+		t.Fatalf("expected pending request to auto-switch speed model to Sonnet 4.6, got %+v", active)
 	}
 
-	// Clicking CycleSpeedModel from sticky Opus 5.5 (index 1) must switch to Haiku 4.5 (index 0).
+	// 2b. Sonnet 4.6 completes with 200 tokens (Opus 5.5 still leads cumulative output at 1000) -> stays auto-switched on Sonnet 4.6.
+	part3 := part2 + `{"type":"assistant","timestamp":"` + t0.Add(25*time.Second).Format(time.RFC3339) + `","requestId":"req2","requestRef":"r2","sessionId":"s1","message":{"id":"m2","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":200}}}` + "\n"
+	if err := os.WriteFile(sessionFile, []byte(part3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.scanIndex([]string{projDir})
+
+	st = s.ViewState()
+	models = st.SpeedLog.Models(nowSec)
+	if models[0].ID() != "Opus 5.5" {
+		t.Fatalf("expected Opus 5.5 ranked first by cumulative output, got %+v", models)
+	}
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Sonnet 4.6" {
+		t.Fatalf("expected active speed model to follow latest main-session model Sonnet 4.6, got %+v", active)
+	}
+
+	// 3. Sidechain /subagents traffic (Haiku 4.5, 3000 tokens + pending) must NOT hijack the main-session model.
+	part4 := part3 + `{"type":"api-request","id":"r3","isSidechain":true,"timestamp":"` + t0.Add(35*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-haiku-4-5"}}` + "\n" +
+		`{"type":"assistant","isSidechain":true,"timestamp":"` + t0.Add(40*time.Second).Format(time.RFC3339) + `","requestId":"req3","requestRef":"r3","sessionId":"s1","message":{"id":"m3","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1500}}}` + "\n"
+	if err := os.WriteFile(sessionFile, []byte(part4), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subJSONL := `{"type":"api-request","id":"rsub1","timestamp":"` + t0.Add(45*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-haiku-4-5"}}` + "\n" +
+		`{"type":"assistant","timestamp":"` + t0.Add(50*time.Second).Format(time.RFC3339) + `","requestId":"reqsub1","requestRef":"rsub1","sessionId":"s-sub","message":{"id":"msub1","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":1500}}}` + "\n" +
+		`{"type":"api-request","id":"rsub2","timestamp":"` + t0.Add(55*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-haiku-4-5"}}` + "\n"
+	if err := os.WriteFile(subagentFile, []byte(subJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.scanIndex([]string{projDir})
+
+	st = s.ViewState()
+	models = st.SpeedLog.Models(nowSec)
+	if len(models) != 3 {
+		t.Fatalf("expected 3 speed models, got %+v", models)
+	}
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Sonnet 4.6" {
+		t.Fatalf("expected sidechain subagent traffic ignored, staying on Sonnet 4.6, got %+v", active)
+	}
+
+	// 4a. Manual CycleSpeedModel preserves manual choice while active main model hasn't changed.
 	s.CycleSpeedModel(models)
 	st = s.ViewState()
-	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Haiku 4.5" {
-		t.Fatalf("expected CycleSpeedModel to advance from Opus 5.5 to Haiku 4.5, got %+v", active)
+	cycled := st.ActiveSpeedModel(models)
+	if cycled == nil || cycled.ID() == "Sonnet 4.6" || st.SpeedModelID != cycled.ID() {
+		t.Fatalf("expected manual cycle away from Sonnet 4.6, got active=%+v speedModelID=%q", cycled, st.SpeedModelID)
+	}
+	// Another sidechain-only update does not reset the user's manual inspection choice.
+	subJSONL2 := subJSONL + `{"type":"assistant","timestamp":"` + t0.Add(60*time.Second).Format(time.RFC3339) + `","requestId":"reqsub2","requestRef":"rsub2","sessionId":"s-sub","message":{"id":"msub2","model":"claude-haiku-4-5","usage":{"input_tokens":10,"output_tokens":500}}}` + "\n"
+	if err := os.WriteFile(subagentFile, []byte(subJSONL2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.scanIndex([]string{projDir})
+	st = s.ViewState()
+	models = st.SpeedLog.Models(nowSec)
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != cycled.ID() {
+		t.Fatalf("expected manual inspection choice %q preserved while main active model unchanged, got %+v", cycled.ID(), active)
+	}
+
+	// 4b. Cycling all the way back to SpeedDefaultID restores auto-follow (SpeedModelID == "").
+	for range len(models) - 1 {
+		s.CycleSpeedModel(models)
+	}
+	st = s.ViewState()
+	if st.SpeedModelID != "" {
+		t.Fatalf("expected cycling back to active default to clear manual override, got %q", st.SpeedModelID)
+	}
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Sonnet 4.6" {
+		t.Fatalf("expected return to Sonnet 4.6, got %+v", active)
+	}
+
+	// 4c. Manual override clears automatically once Claude Code switches to a new main-session model (Opus 5.5 fast).
+	s.CycleSpeedModel(models)
+	part5 := part4 + `{"type":"api-request","id":"r4","timestamp":"` + t0.Add(70*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-opus-5-5","speed":"fast"}}` + "\n" +
+		`{"type":"assistant","timestamp":"` + t0.Add(75*time.Second).Format(time.RFC3339) + `","requestId":"req4","requestRef":"r4","sessionId":"s1","message":{"id":"m4","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":150,"speed":"fast"}}}` + "\n"
+	if err := os.WriteFile(sessionFile, []byte(part5), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.scanIndex([]string{projDir})
+	st = s.ViewState()
+	models = st.SpeedLog.Models(nowSec)
+	if st.SpeedModelID != "" {
+		t.Fatalf("expected new active model to clear manual override, got %q", st.SpeedModelID)
+	}
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Opus 5.5|fast" {
+		t.Fatalf("expected auto-switch to Opus 5.5|fast, got %+v", active)
+	}
+
+	// 5. In-flight api-request for Opus 5.5 without params.speed attaches to Opus 5.5|fast without flickering back to Opus 5.5.
+	part6 := part5 + `{"type":"api-request","id":"r5","timestamp":"` + t0.Add(85*time.Second).Format(time.RFC3339) + `","params":{"model":"claude-opus-5-5"}}` + "\n"
+	if err := os.WriteFile(sessionFile, []byte(part6), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.scanIndex([]string{projDir})
+	st = s.ViewState()
+	models = st.SpeedLog.Models(nowSec)
+	if active := st.ActiveSpeedModel(models); active == nil || active.ID() != "Opus 5.5|fast" {
+		t.Fatalf("expected unlabeled fast-mode pending request to keep Opus 5.5|fast active, got %+v", active)
 	}
 }
 

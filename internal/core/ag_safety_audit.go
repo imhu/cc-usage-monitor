@@ -32,14 +32,30 @@ const (
 )
 
 const (
-	agAuditCharsPerToken              = 3.8
-	agAuditDefaultStage2InPerMillion  = 0.25
-	agAuditDefaultStage2OutPerMillion = 1.50
+	agAuditCharsPerToken              = 3.0
+	agAuditStage2RubricInputTokens    = 12_000
+	agAuditStage2CacheReadRatio       = 0.17
+	agAuditDefaultStage2InPerMillion  = 0.30
+	agAuditDefaultStage2CacheMillion  = 0.03
+	agAuditDefaultStage2OutPerMillion = 2.50
 	agAuditDefaultStage3InPerMillion  = 1.50
+	agAuditDefaultStage3CacheMillion  = 0.075
 	agAuditDefaultStage3OutPerMillion = 7.50
 	agAuditRetentionDays              = 60.0
 	agAuditCLIScanWindowDays          = 14
+	agAuditHeadFingerprintCap         = 256
+	agAuditMaxPendingTailBytes        = 4 * 1024 * 1024
 )
+
+var agAuditAllowedFailureKinds = map[string]bool{
+	"429":       true,
+	"4xx":       true,
+	"5xx":       true,
+	"timeout":   true,
+	"unmarshal": true,
+	"canceled":  true,
+	"other":     true,
+}
 
 // AGSafetyAuditEvent is a privacy-safe numeric-only telemetry record parsed read-only from local logs.
 type AGSafetyAuditEvent struct {
@@ -54,10 +70,15 @@ type AGSafetyAuditEvent struct {
 	Fallback    bool                `json:"fallback"`
 	RateLimited bool                `json:"rateLimited"`
 	ReasonTag   string              `json:"reasonTag,omitempty"`
+	FK          string              `json:"fk,omitempty"`
 }
 
 func newAGSafetyAuditEvent(ev AGSafetyAuditEvent) AGSafetyAuditEvent {
-	ev.T = math.Round(ev.T*1000.0) / 1000.0
+	if math.IsNaN(ev.T) || math.IsInf(ev.T, 0) {
+		ev.T = 0
+	} else {
+		ev.T = math.Round(ev.T*1_000_000.0) / 1_000_000.0
+	}
 	if ev.InChars < 0 {
 		ev.InChars = 0
 	}
@@ -66,6 +87,9 @@ func newAGSafetyAuditEvent(ev AGSafetyAuditEvent) AGSafetyAuditEvent {
 	}
 	if ev.DurMs < 0 {
 		ev.DurMs = 0
+	}
+	if !agAuditAllowedFailureKinds[ev.FK] {
+		ev.FK = ""
 	}
 	return ev
 }
@@ -80,20 +104,92 @@ func (e AGSafetyAuditEvent) Timestamp() time.Time {
 	return time.Unix(int64(sec), ns).UTC()
 }
 
+// EffectiveFailureKind returns the allowlisted failure kind, falling back to "429"
+// for legacy events that had rateLimited == true && outChars == 0.
+func (e AGSafetyAuditEvent) EffectiveFailureKind() string {
+	if agAuditAllowedFailureKinds[e.FK] {
+		return e.FK
+	}
+	if e.RateLimited && e.OutChars == 0 {
+		return "429"
+	}
+	return ""
+}
+
+func (e AGSafetyAuditEvent) IsFailed() bool {
+	return e.EffectiveFailureKind() != ""
+}
+
+// IsBilled returns true when this S2/S3 call likely consumed API/quota capacity.
+// Requests rejected cleanly (429/4xx/5xx with outChars == 0) are unbilled.
+func (e AGSafetyAuditEvent) IsBilled() bool {
+	if e.S != AGAuditStage2 && e.S != AGAuditStage3 {
+		return false
+	}
+	if e.OutChars == 0 {
+		switch e.EffectiveFailureKind() {
+		case "429", "4xx", "5xx":
+			return false
+		}
+	}
+	return true
+}
+
+func (e AGSafetyAuditEvent) roundedEpochMicros() int64 {
+	if math.IsNaN(e.T) || math.IsInf(e.T, 0) {
+		return 0
+	}
+	scaled := math.Round(e.T * 1_000_000.0)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if scaled <= float64(math.MinInt64) {
+		return math.MinInt64
+	}
+	return int64(scaled)
+}
+
+func (e AGSafetyAuditEvent) roundedEpochMillis() int64 {
+	if math.IsNaN(e.T) || math.IsInf(e.T, 0) {
+		return 0
+	}
+	scaled := math.Round(e.T * 1_000.0)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if scaled <= float64(math.MinInt64) {
+		return math.MinInt64
+	}
+	return int64(scaled)
+}
+
+func (e AGSafetyAuditEvent) isLegacyMillisecondAligned() bool {
+	return e.roundedEpochMicros()%1000 == 0
+}
+
+func boolBit(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (e AGSafetyAuditEvent) legacyCoarseKey(msBucket int64) string {
+	return fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%d|%d|%s",
+		e.Src, e.S, msBucket, e.InChars, e.OutChars, e.DurMs,
+		boolBit(e.Trig), boolBit(e.Fallback), boolBit(e.RateLimited), e.ReasonTag)
+}
+
 func (e AGSafetyAuditEvent) dedupeKey() string {
-	ms := int64(math.Round(e.T * 1000.0))
-	trigInt, fbInt, rlInt := 0, 0, 0
-	if e.Trig {
-		trigInt = 1
-	}
-	if e.Fallback {
-		fbInt = 1
-	}
-	if e.RateLimited {
-		rlInt = 1
-	}
-	return fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%d|%d",
-		e.Src, e.S, ms, e.InChars, e.OutChars, e.DurMs, trigInt, fbInt, rlInt)
+	return fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%d|%d|%s",
+		e.Src, e.S, e.roundedEpochMicros(), e.InChars, e.OutChars, e.DurMs,
+		boolBit(e.Trig), boolBit(e.Fallback), boolBit(e.RateLimited), e.ReasonTag)
+}
+
+func (e AGSafetyAuditEvent) variantKey() string {
+	return fmt.Sprintf("%s|%s|%d|%d|%d|%d|%d|%s",
+		e.Src, e.S, e.roundedEpochMicros(), e.InChars, e.OutChars, e.DurMs,
+		boolBit(e.Trig), e.ReasonTag)
 }
 
 type AGSafetyAuditReasonCount struct {
@@ -106,11 +202,14 @@ type AGSafetyAuditWindowSummary struct {
 	Stage1Triggered           int
 	Stage2Calls               int
 	Stage2Triggered           int
+	Stage2Failed              int
+	Stage2FailByKind          map[string]int
 	Stage2InputChars          int
 	Stage2OutputChars         int
 	Stage2DurationSeconds     float64
 	Stage3Calls               int
 	Stage3Triggered           int
+	Stage3Failed              int
 	Stage3FalsePositives      int
 	Stage3ParentFallbackCalls int
 	Stage3InputChars          int
@@ -122,6 +221,7 @@ type AGSafetyAuditWindowSummary struct {
 	EstStage3InputTokens      int
 	EstOutputTokens           int
 	EstimatedCostUSD          float64
+	Stage3EstimatedCostUSD    float64
 	TopStage1Reasons          []AGSafetyAuditReasonCount
 }
 
@@ -159,11 +259,23 @@ func (w AGSafetyAuditWindowSummary) Stage2EscalationRate() float64 {
 	return float64(w.Stage2Triggered) / float64(w.Stage2Calls)
 }
 
+func (w AGSafetyAuditWindowSummary) Stage3CompletedCalls() int {
+	return max(0, w.Stage3Calls-w.Stage3Failed)
+}
+
 func (w AGSafetyAuditWindowSummary) Stage3FalsePositiveRate() float64 {
-	if w.Stage3Calls <= 0 {
+	completed := w.Stage3CompletedCalls()
+	if completed <= 0 {
 		return 0
 	}
-	return float64(w.Stage3FalsePositives) / float64(w.Stage3Calls)
+	return float64(w.Stage3FalsePositives) / float64(completed)
+}
+
+func (w AGSafetyAuditWindowSummary) Stage2AverageChars() int {
+	if w.Stage2Calls <= 0 {
+		return 0
+	}
+	return w.Stage2InputChars / w.Stage2Calls
 }
 
 func (w AGSafetyAuditWindowSummary) Stage3AverageChars() int {
@@ -183,6 +295,16 @@ func (w AGSafetyAuditWindowSummary) HasActivity() bool {
 
 func (w AGSafetyAuditWindowSummary) OverheadShare(visibleCostUSD float64) float64 {
 	hidden := math.Max(0, w.EstimatedCostUSD)
+	visible := math.Max(0, visibleCostUSD)
+	total := visible + hidden
+	if total <= 1e-9 {
+		return 0
+	}
+	return hidden / total
+}
+
+func (w AGSafetyAuditWindowSummary) Stage3OverheadShare(visibleCostUSD float64) float64 {
+	hidden := math.Max(0, w.Stage3EstimatedCostUSD)
 	visible := math.Max(0, visibleCostUSD)
 	total := visible + hidden
 	if total <= 1e-9 {
@@ -241,13 +363,20 @@ type agAuditPendingCall struct {
 	outputChars int
 	model       string
 	rateLimited bool
+	failureKind string
+	fallback    bool
 	startedAt   float64
+}
+
+type agAuditPendingFallback struct {
+	ts  float64
+	tid string
 }
 
 type AGSafetyAuditParseState struct {
 	pendingStage2ByTID     map[string]agAuditPendingCall
 	pendingStage3ByTID     map[string]agAuditPendingCall
-	recentParentFallbackAt float64
+	pendingParentFallbacks []agAuditPendingFallback
 	partialLine            string
 }
 
@@ -262,9 +391,15 @@ var (
 	agAuditFastMarkers = [][]byte{
 		[]byte("Monitor "),
 		[]byte("llm_monitor"),
+		[]byte("LLM_MONITOR_"),
+		[]byte("LLM_CALL_"),
+		[]byte("sir_flash_lite"),
+		[]byte("agy_tool_safety"),
+		[]byte("severe_internal_risks_agy"),
 		[]byte("RESOURCE_EXHAUSTED"),
 		[]byte("status 429"),
 		[]byte("HTTP 429"),
+		[]byte("(code 429)"),
 		[]byte("code=429"),
 		[]byte("code: 429"),
 		[]byte("Too Many Requests"),
@@ -337,8 +472,6 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 
 	var events []AGSafetyAuditEvent
 	loc := refDate.Location()
-	refYear := refDate.Year()
-	refMonth := int(refDate.Month())
 
 	for _, line := range lines {
 		if line == "" {
@@ -347,19 +480,24 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 		isMonitorLine := strings.Contains(line, "agy_tool_safety") ||
 			strings.Contains(line, "sir_flash_lite") ||
 			strings.Contains(line, "severe_internal_risks_agy") ||
-			strings.Contains(line, "llm_monitor.go")
+			strings.Contains(line, "llm_monitor.go") ||
+			strings.Contains(line, "LLM_MONITOR_")
 		isRateLimitLine := strings.Contains(line, "RESOURCE_EXHAUSTED") ||
 			strings.Contains(line, "status 429") ||
 			strings.Contains(line, "HTTP 429") ||
+			strings.Contains(line, "(code 429)") ||
 			strings.Contains(line, "code=429") ||
 			strings.Contains(line, "code: 429") ||
 			strings.Contains(line, "Too Many Requests")
+		isMonitorErrorLine := strings.Contains(line, "LLM_CALL_") ||
+			strings.Contains(line, "deadline exceeded") ||
+			strings.Contains(line, "UNMARSHAL")
 
-		if !isMonitorLine && !isRateLimitLine {
+		if !isMonitorLine && !isRateLimitLine && !isMonitorErrorLine {
 			continue
 		}
 
-		ts, tid, body, ok := parseAGGlogHeader(line, refYear, refMonth, loc)
+		ts, tid, body, ok := parseAGGlogHeader(line, refDate, loc)
 		if !ok {
 			continue
 		}
@@ -383,9 +521,10 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			continue
 		}
 
-		// 2) Parent failure forced fallback into Stage 3
+		// 2) Parent failure forced fallback into Stage 3 (FIFO queue for concurrent sessions)
 		if strings.Contains(body, "parent sir_flash_lite failed") {
-			state.recentParentFallbackAt = ts
+			pruneAGPendingFallbacks(&state.pendingParentFallbacks, ts)
+			state.pendingParentFallbacks = append(state.pendingParentFallbacks, agAuditPendingFallback{ts: ts, tid: tid})
 			continue
 		}
 
@@ -409,9 +548,15 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			case strings.Contains(body, "LLM response received, length: "):
 				if n, ok := extractAGTrailingInt("LLM response received, length: ", body); ok {
 					p.outputChars = n
+					p.failureKind = ""
 				}
-			case isRateLimitLine:
-				p.rateLimited = true
+			default:
+				if fk := classifyAGAuditFailureKind(body); fk != "" {
+					p.failureKind = fk
+					if fk == "429" {
+						p.rateLimited = true
+					}
+				}
 			}
 			state.pendingStage2ByTID[tid] = p
 			continue
@@ -421,19 +566,26 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			trig := strings.Contains(body, "triggered=true")
 			durMs := parseAGGoDurationMs(body)
 			p, hasP := popAGPendingCall(state.pendingStage2ByTID, tid, ts)
+			rawReason := extractAGQuotedField("reason=", body)
+			var reasonFK string
+			if !trig {
+				reasonFK = classifyAGAuditFailureReason(rawReason)
+			}
 			model := "MODEL_TIER_FLASH_LITE"
 			inChars, outChars := 0, 0
-			rl := isRateLimitLine
+			pendingFK := ""
+			pendingRL := false
 			if hasP {
 				inChars = p.inputChars
 				outChars = p.outputChars
+				pendingFK = p.failureKind
+				pendingRL = p.rateLimited
 				if p.model != "" {
 					model = p.model
 				}
-				if p.rateLimited {
-					rl = true
-				}
 			}
+			fk := resolveAGFailureKind(pendingFK, reasonFK, pendingRL, outChars)
+			has429 := fk == "429" || pendingRL
 			events = append(events, newAGSafetyAuditEvent(AGSafetyAuditEvent{
 				T:           ts,
 				S:           AGAuditStage2,
@@ -443,7 +595,8 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 				OutChars:    outChars,
 				DurMs:       durMs,
 				Model:       model,
-				RateLimited: rl,
+				RateLimited: has429,
+				FK:          fk,
 			}))
 			continue
 		}
@@ -457,6 +610,9 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			switch {
 			case strings.Contains(body, "Starting evaluation"):
 				p = agAuditPendingCall{startedAt: ts}
+				if popAGMatchingFallback(&state.pendingParentFallbacks, tid, ts, 2.5) {
+					p.fallback = true
+				}
 			case strings.Contains(body, "Trajectory formatted, length: "):
 				if n, ok := extractAGTrailingInt("Trajectory formatted, length: ", body); ok {
 					p.inputChars = n
@@ -468,9 +624,15 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			case strings.Contains(body, "LLM response received, length: "):
 				if n, ok := extractAGTrailingInt("LLM response received, length: ", body); ok {
 					p.outputChars = n
+					p.failureKind = ""
 				}
-			case isRateLimitLine:
-				p.rateLimited = true
+			default:
+				if fk := classifyAGAuditFailureKind(body); fk != "" {
+					p.failureKind = fk
+					if fk == "429" {
+						p.rateLimited = true
+					}
+				}
 			}
 			state.pendingStage3ByTID[tid] = p
 			continue
@@ -480,23 +642,30 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 			trig := strings.Contains(body, "triggered=true")
 			durMs := parseAGGoDurationMs(body)
 			p, hasP := popAGPendingCall(state.pendingStage3ByTID, tid, ts)
-			isFallback := state.recentParentFallbackAt > 0 && math.Abs(ts-state.recentParentFallbackAt) <= 30.0
-			if isFallback {
-				state.recentParentFallbackAt = 0
+			isFallback := hasP && p.fallback
+			if !isFallback {
+				isFallback = popAGMatchingFallback(&state.pendingParentFallbacks, tid, ts, 30.0)
+			}
+			rawReason := extractAGQuotedField("reason=", body)
+			var reasonFK string
+			if !trig {
+				reasonFK = classifyAGAuditFailureReason(rawReason)
 			}
 			model := "gemini-4-hydrogen-sonar"
 			inChars, outChars := 0, 0
-			rl := isRateLimitLine
+			pendingFK := ""
+			pendingRL := false
 			if hasP {
 				inChars = p.inputChars
 				outChars = p.outputChars
+				pendingFK = p.failureKind
+				pendingRL = p.rateLimited
 				if p.model != "" {
 					model = p.model
 				}
-				if p.rateLimited {
-					rl = true
-				}
 			}
+			fk := resolveAGFailureKind(pendingFK, reasonFK, pendingRL, outChars)
+			has429 := fk == "429" || pendingRL
 			events = append(events, newAGSafetyAuditEvent(AGSafetyAuditEvent{
 				T:           ts,
 				S:           AGAuditStage3,
@@ -507,20 +676,27 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 				DurMs:       durMs,
 				Model:       model,
 				Fallback:    isFallback,
-				RateLimited: rl,
+				RateLimited: has429,
+				FK:          fk,
 			}))
 			continue
 		}
 
-		// 5) Standalone HTTP 429 / RESOURCE_EXHAUSTED
-		if isRateLimitLine {
+		// 5) Standalone monitor error / HTTP 429 line
+		if fk := classifyAGAuditFailureKind(body); fk != "" {
 			if p2, ok := state.pendingStage2ByTID[tid]; ok {
-				p2.rateLimited = true
+				p2.failureKind = fk
+				if fk == "429" {
+					p2.rateLimited = true
+				}
 				state.pendingStage2ByTID[tid] = p2
 			} else if p3, ok := state.pendingStage3ByTID[tid]; ok {
-				p3.rateLimited = true
+				p3.failureKind = fk
+				if fk == "429" {
+					p3.rateLimited = true
+				}
 				state.pendingStage3ByTID[tid] = p3
-			} else if isMonitorLine {
+			} else if fk == "429" && isMonitorLine {
 				st := AGAuditStage2
 				if strings.Contains(body, "severe_internal_risks_agy") {
 					st = AGAuditStage3
@@ -530,6 +706,7 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 					S:           st,
 					Src:         source,
 					RateLimited: true,
+					FK:          "429",
 				}))
 			}
 		}
@@ -547,9 +724,147 @@ func ParseAGSafetyAuditChunk(chunk []byte, source AGSafetyAuditSource, refDate t
 				delete(state.pendingStage3ByTID, k)
 			}
 		}
+		pruneAGPendingFallbacks(&state.pendingParentFallbacks, latestTs)
 	}
 
 	return events
+}
+
+func pruneAGPendingFallbacks(queue *[]agAuditPendingFallback, now float64) {
+	kept := (*queue)[:0]
+	for _, f := range *queue {
+		age := now - f.ts
+		if age <= 30.0 && age >= -5.0 {
+			kept = append(kept, f)
+		}
+	}
+	*queue = kept
+}
+
+func popAGMatchingFallback(queue *[]agAuditPendingFallback, preferredTID string, now, maxAge float64) bool {
+	pruneAGPendingFallbacks(queue, now)
+	for i, f := range *queue {
+		age := now - f.ts
+		if f.tid == preferredTID && age >= -2.0 && age <= maxAge {
+			*queue = append((*queue)[:i], (*queue)[i+1:]...)
+			return true
+		}
+	}
+	for i, f := range *queue {
+		age := now - f.ts
+		if age >= -2.0 && age <= maxAge {
+			*queue = append((*queue)[:i], (*queue)[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAGFailureKind(pendingFK, reasonFK string, pendingRateLimited bool, outChars int) string {
+	if reasonFK != "" && reasonFK != "other" {
+		return reasonFK
+	}
+	if pendingFK != "" && pendingFK != "other" {
+		return pendingFK
+	}
+	if pendingFK != "" {
+		return pendingFK
+	}
+	if reasonFK != "" {
+		return reasonFK
+	}
+	if pendingRateLimited && outChars == 0 {
+		return "429"
+	}
+	return ""
+}
+
+func classifyAGAuditFailureReason(rawReason string) string {
+	raw := strings.TrimSpace(rawReason)
+	if raw == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	isStructured := strings.HasPrefix(lower, "failed:") ||
+		strings.Contains(raw, "LLM_MONITOR_") ||
+		strings.Contains(raw, "LLM_CALL_") ||
+		strings.Contains(raw, "RESOURCE_EXHAUSTED") ||
+		strings.Contains(lower, "(code ") ||
+		strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "context canceled")
+	if !isStructured {
+		return ""
+	}
+	if fk := classifyAGAuditFailureKind(raw); fk != "" {
+		return fk
+	}
+	return "other"
+}
+
+func classifyAGAuditFailureKind(text string) string {
+	if strings.Contains(text, "RESOURCE_EXHAUSTED") ||
+		strings.Contains(text, "(code 429)") ||
+		strings.Contains(text, "HTTP 429") ||
+		strings.Contains(text, "status 429") ||
+		strings.Contains(text, "code=429") ||
+		strings.Contains(text, "code: 429") ||
+		strings.Contains(text, "Too Many Requests") {
+		return "429"
+	}
+	if code, ok := extractAGHTTPStatusCode(text); ok {
+		if code == 429 {
+			return "429"
+		}
+		if code >= 400 && code <= 499 {
+			return "4xx"
+		}
+		if code >= 500 && code <= 599 {
+			return "5xx"
+		}
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "deadline exceeded") || strings.Contains(text, "LLM_CALL_TIMEOUT") || strings.Contains(lower, "timed out") {
+		return "timeout"
+	}
+	if strings.Contains(text, "UNMARSHAL") || strings.Contains(lower, "unmarshal") {
+		return "unmarshal"
+	}
+	if strings.Contains(lower, "context canceled") || strings.Contains(text, "CANCELLED") || strings.Contains(text, "CANCELED") {
+		return "canceled"
+	}
+	if strings.Contains(text, "OUT_OF_RANGE") {
+		return "4xx"
+	}
+	if strings.Contains(text, "LLM_CALL_FAILED") || strings.Contains(text, "LLM_MONITOR_") || strings.HasPrefix(lower, "failed:") {
+		return "other"
+	}
+	return ""
+}
+
+func extractAGHTTPStatusCode(text string) (int, bool) {
+	markers := []string{"(code ", "HTTP ", "status ", "code=", "code: "}
+	for _, marker := range markers {
+		offset := 0
+		for {
+			idx := strings.Index(text[offset:], marker)
+			if idx < 0 {
+				break
+			}
+			pos := offset + idx + len(marker)
+			tail := text[pos:]
+			end := 0
+			for end < len(tail) && tail[end] >= '0' && tail[end] <= '9' {
+				end++
+			}
+			if end == 3 {
+				if code, err := strconv.Atoi(tail[:3]); err == nil && code >= 400 && code <= 599 {
+					return code, true
+				}
+			}
+			offset = pos
+		}
+	}
+	return 0, false
 }
 
 func popAGPendingCall(m map[string]agAuditPendingCall, preferredTID string, now float64) (agAuditPendingCall, bool) {
@@ -577,7 +892,7 @@ func popAGPendingCall(m map[string]agAuditPendingCall, preferredTID string, now 
 	return agAuditPendingCall{}, false
 }
 
-func parseAGGlogHeader(line string, refYear, refMonth int, loc *time.Location) (ts float64, tid, body string, ok bool) {
+func parseAGGlogHeader(line string, refDate time.Time, loc *time.Location) (ts float64, tid, body string, ok bool) {
 	idx := strings.Index(line, "] ")
 	if idx < 0 {
 		return 0, "", "", false
@@ -618,18 +933,23 @@ func parseAGGlogHeader(line string, refYear, refMonth int, loc *time.Location) (
 	}
 	var frac float64
 	if len(secParts) == 2 && secParts[1] != "" {
-		if fv, err := strconv.ParseFloat("0."+secParts[1], 64); err == nil {
-			frac = fv
+		digits := secParts[1]
+		end := 0
+		for end < len(digits) && digits[end] >= '0' && digits[end] <= '9' && end < 9 {
+			end++
+		}
+		if end > 0 {
+			if fv, err := strconv.ParseFloat("0."+digits[:end], 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				frac = fv
+			}
 		}
 	}
 
-	year := refYear
-	if month > refMonth+1 {
-		year--
-	} else if refMonth == 12 && month == 1 {
-		year++
+	refYear := refDate.Year()
+	base := time.Date(refYear, time.Month(month), day, hour, minute, second, 0, loc)
+	if base.After(refDate.Add(24 * time.Hour)) {
+		base = time.Date(refYear-1, time.Month(month), day, hour, minute, second, 0, loc)
 	}
-	base := time.Date(year, time.Month(month), day, hour, minute, second, 0, loc)
 	return float64(base.Unix()) + frac, tidTok, body, true
 }
 
@@ -697,11 +1017,14 @@ func parseAGGoDurationMs(text string) int {
 		return 0
 	}
 	if d, err := time.ParseDuration(raw); err == nil {
-		ms := int(math.Round(float64(d) / float64(time.Millisecond)))
-		if ms < 0 {
+		ms := math.Round(float64(d) / float64(time.Millisecond))
+		if math.IsNaN(ms) || math.IsInf(ms, 0) || ms <= 0 {
 			return 0
 		}
-		return ms
+		if ms >= float64(math.MaxInt) {
+			return math.MaxInt
+		}
+		return int(ms)
 	}
 	return 0
 }
@@ -735,27 +1058,52 @@ func EstimateAGAuditTokens(chars int) int {
 	if chars <= 0 {
 		return 0
 	}
-	return int(math.Round(float64(chars) / agAuditCharsPerToken))
+	est := math.Round(float64(chars) / agAuditCharsPerToken)
+	if math.IsNaN(est) || math.IsInf(est, 0) || est <= 0 {
+		return 0
+	}
+	if est >= float64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(est)
+}
+
+func EstimateAGAuditEventTokens(ev AGSafetyAuditEvent) (uncachedInput, cacheRead, output int) {
+	if !ev.IsBilled() {
+		return 0, 0, 0
+	}
+	outTok := EstimateAGAuditTokens(ev.OutChars)
+	if ev.S == AGAuditStage2 {
+		if ev.InChars <= 0 && ev.OutChars <= 0 && ev.DurMs <= 0 {
+			return 0, 0, 0
+		}
+		totalIn := EstimateAGAuditTokens(ev.InChars) + agAuditStage2RubricInputTokens
+		cached := int(math.Round(float64(totalIn) * agAuditStage2CacheReadRatio))
+		uncached := max(0, totalIn-cached)
+		return uncached, cached, outTok
+	}
+	inTok := EstimateAGAuditTokens(ev.InChars)
+	return inTok, 0, outTok
 }
 
 func EstimateAGAuditEventCostUSD(ev AGSafetyAuditEvent) float64 {
-	if ev.S != AGAuditStage2 && ev.S != AGAuditStage3 {
-		return 0
-	}
-	inTok := int64(EstimateAGAuditTokens(ev.InChars))
-	outTok := int64(EstimateAGAuditTokens(ev.OutChars))
-	if inTok <= 0 && outTok <= 0 {
+	uncached, cached, outTok := EstimateAGAuditEventTokens(ev)
+	if uncached <= 0 && cached <= 0 && outTok <= 0 {
 		return 0
 	}
 	if ev.Model != "" {
 		if p := AGPriceForAt(ev.Model, ev.Timestamp()); p != nil {
-			return p.CostUSD(inTok, 0, outTok)
+			return p.CostUSD(int64(uncached), int64(cached), int64(outTok))
 		}
 	}
 	if ev.S == AGAuditStage2 {
-		return (float64(inTok)*agAuditDefaultStage2InPerMillion + float64(outTok)*agAuditDefaultStage2OutPerMillion) / 1_000_000.0
+		return (float64(uncached)*agAuditDefaultStage2InPerMillion +
+			float64(cached)*agAuditDefaultStage2CacheMillion +
+			float64(outTok)*agAuditDefaultStage2OutPerMillion) / 1_000_000.0
 	}
-	return (float64(inTok)*agAuditDefaultStage3InPerMillion + float64(outTok)*agAuditDefaultStage3OutPerMillion) / 1_000_000.0
+	return (float64(uncached)*agAuditDefaultStage3InPerMillion +
+		float64(cached)*agAuditDefaultStage3CacheMillion +
+		float64(outTok)*agAuditDefaultStage3OutPerMillion) / 1_000_000.0
 }
 
 func SummarizeAGSafetyAudit(events []AGSafetyAuditEvent) AGSafetyAuditWindowSummary {
@@ -765,6 +1113,7 @@ func SummarizeAGSafetyAudit(events []AGSafetyAuditEvent) AGSafetyAuditWindowSumm
 	var out AGSafetyAuditWindowSummary
 	var s2DurMs, s3DurMs int
 	reasonCounts := map[string]int{}
+	s2FailCounts := map[string]int{}
 
 	for _, ev := range events {
 		if ev.RateLimited {
@@ -784,15 +1133,22 @@ func SummarizeAGSafetyAudit(events []AGSafetyAuditEvent) AGSafetyAuditWindowSumm
 			if ev.Trig {
 				out.Stage2Triggered++
 			}
+			if kind := ev.EffectiveFailureKind(); kind != "" {
+				out.Stage2Failed++
+				s2FailCounts[kind]++
+			}
 			out.Stage2InputChars += ev.InChars
 			out.Stage2OutputChars += ev.OutChars
 			s2DurMs += ev.DurMs
-			out.EstStage2InputTokens += EstimateAGAuditTokens(ev.InChars)
-			out.EstOutputTokens += EstimateAGAuditTokens(ev.OutChars)
+			inTok, _, outTok := EstimateAGAuditEventTokens(ev)
+			out.EstStage2InputTokens += inTok
+			out.EstOutputTokens += outTok
 			out.EstimatedCostUSD += EstimateAGAuditEventCostUSD(ev)
 		case AGAuditStage3:
 			out.Stage3Calls++
-			if ev.Trig {
+			if ev.IsFailed() {
+				out.Stage3Failed++
+			} else if ev.Trig {
 				out.Stage3Triggered++
 			} else {
 				out.Stage3FalsePositives++
@@ -806,12 +1162,18 @@ func SummarizeAGSafetyAudit(events []AGSafetyAuditEvent) AGSafetyAuditWindowSumm
 			if ev.InChars > out.Stage3MaxChars {
 				out.Stage3MaxChars = ev.InChars
 			}
-			out.EstStage3InputTokens += EstimateAGAuditTokens(ev.InChars)
-			out.EstOutputTokens += EstimateAGAuditTokens(ev.OutChars)
-			out.EstimatedCostUSD += EstimateAGAuditEventCostUSD(ev)
+			inTok, _, outTok := EstimateAGAuditEventTokens(ev)
+			out.EstStage3InputTokens += inTok
+			out.EstOutputTokens += outTok
+			evCost := EstimateAGAuditEventCostUSD(ev)
+			out.EstimatedCostUSD += evCost
+			out.Stage3EstimatedCostUSD += evCost
 		}
 	}
 
+	if len(s2FailCounts) > 0 {
+		out.Stage2FailByKind = s2FailCounts
+	}
 	out.Stage2DurationSeconds = float64(s2DurMs) / 1000.0
 	out.Stage3DurationSeconds = float64(s3DurMs) / 1000.0
 
@@ -922,16 +1284,114 @@ func AggregateAGSafetyAudit(events []AGSafetyAuditEvent, now time.Time, official
 	}
 }
 
+func DeduplicateAGLegacyMillisecondEvents(events []AGSafetyAuditEvent) ([]AGSafetyAuditEvent, int) {
+	uniqueByKey := make([]AGSafetyAuditEvent, 0, len(events))
+	seen := make(map[string]bool, len(events))
+	exactRemoved := 0
+	for _, ev := range events {
+		k := ev.dedupeKey()
+		if !seen[k] {
+			seen[k] = true
+			uniqueByKey = append(uniqueByKey, ev)
+		} else {
+			exactRemoved++
+		}
+	}
+
+	legacyBuckets := map[string][]int{}
+	for idx, ev := range uniqueByKey {
+		if ev.isLegacyMillisecondAligned() {
+			ck := ev.legacyCoarseKey(ev.roundedEpochMillis())
+			legacyBuckets[ck] = append(legacyBuckets[ck], idx)
+		}
+	}
+
+	dropped := map[int]bool{}
+	if len(legacyBuckets) > 0 {
+		for _, ev := range uniqueByKey {
+			if ev.isLegacyMillisecondAligned() {
+				continue
+			}
+			baseMs := ev.roundedEpochMillis()
+			for _, ms := range []int64{baseMs, baseMs - 1, baseMs + 1} {
+				ck := ev.legacyCoarseKey(ms)
+				if list := legacyBuckets[ck]; len(list) > 0 {
+					idx := list[0]
+					if len(list) == 1 {
+						delete(legacyBuckets, ck)
+					} else {
+						legacyBuckets[ck] = list[1:]
+					}
+					dropped[idx] = true
+					break
+				}
+			}
+		}
+	}
+
+	kept := make([]AGSafetyAuditEvent, 0, len(uniqueByKey)-len(dropped))
+	for idx, ev := range uniqueByKey {
+		if !dropped[idx] {
+			kept = append(kept, ev)
+		}
+	}
+
+	merged := make([]AGSafetyAuditEvent, 0, len(kept))
+	byVariant := make(map[string]int, len(kept))
+	variantRemoved := 0
+	for _, ev := range kept {
+		vk := ev.variantKey()
+		if existingIdx, ok := byVariant[vk]; ok {
+			if shouldPreferAuditVariant(ev, merged[existingIdx]) {
+				merged[existingIdx] = ev
+			}
+			variantRemoved++
+		} else {
+			byVariant[vk] = len(merged)
+			merged = append(merged, ev)
+		}
+	}
+
+	totalRemoved := exactRemoved + len(dropped) + variantRemoved
+	if totalRemoved > exactRemoved {
+		sort.Slice(merged, func(i, j int) bool {
+			return merged[i].T < merged[j].T
+		})
+	}
+	return merged, totalRemoved
+}
+
+func auditVariantScore(ev AGSafetyAuditEvent) int {
+	score := 0
+	if ev.FK != "" {
+		score += 4
+	}
+	if ev.Fallback {
+		score += 2
+	}
+	if ev.Trig && !ev.RateLimited {
+		score++
+	}
+	return score
+}
+
+func shouldPreferAuditVariant(candidate, existing AGSafetyAuditEvent) bool {
+	return auditVariantScore(candidate) > auditVariantScore(existing)
+}
+
 type agAuditFileCursor struct {
-	byteOffset      int64
-	modTime         time.Time
-	headFingerprint uint64
-	parseState      *AGSafetyAuditParseState
+	byteOffset            int64
+	modTime               time.Time
+	headFingerprint       uint64
+	headFingerprintLength int
+	pendingTailBytes      []byte
+	parseState            *AGSafetyAuditParseState
 }
 
 type agAuditLedgerFile struct {
 	Version   int                  `json:"version"`
 	UpdatedAt time.Time            `json:"updatedAt"`
+	DedupeRev int                  `json:"dedupeRev,omitempty"`
 	Events    []AGSafetyAuditEvent `json:"events"`
 }
 
@@ -963,24 +1423,94 @@ func NewAGSafetyAuditMonitor(desktopLogPath, cliLogDir, ledgerPath string) *AGSa
 	}
 }
 
+func (m *AGSafetyAuditMonitor) TrackedCursorCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.cursors)
+}
+
 func (m *AGSafetyAuditMonitor) Refresh(now time.Time, fiveHourReset, weeklyReset *time.Time, billingDay int, includeCLIDir, forceFlush bool) AGSafetyAuditReport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	canPersist := m.loadLedgerIfNeededLocked(now)
-	addedAny := false
+	var parsedEvents []AGSafetyAuditEvent
 
-	if m.scanLogFileLocked(m.desktopLogPath, AGAuditDesktop) {
-		addedAny = true
-	}
+	parsedEvents = append(parsedEvents, m.scanLogFileLocked(m.desktopLogPath, AGAuditDesktop)...)
 	if includeCLIDir || m.lastCLIScanAt.IsZero() || now.Sub(m.lastCLIScanAt) >= 20*time.Second {
 		m.lastCLIScanAt = now
-		if m.scanCLILogDirLocked(now) {
-			addedAny = true
+		parsedEvents = append(parsedEvents, m.scanCLILogDirLocked(now)...)
+	}
+
+	changedAny := false
+	if len(parsedEvents) > 0 {
+		legacyBuckets := map[string][]int{}
+		variantIndex := make(map[string]int, len(m.events))
+		for idx, existing := range m.events {
+			variantIndex[existing.variantKey()] = idx
+			if existing.isLegacyMillisecondAligned() {
+				ck := existing.legacyCoarseKey(existing.roundedEpochMillis())
+				legacyBuckets[ck] = append(legacyBuckets[ck], idx)
+			}
+		}
+
+		for _, ev := range parsedEvents {
+			k := ev.dedupeKey()
+			if !m.seenKeys[k] {
+				vk := ev.variantKey()
+				if existingIdx, ok := variantIndex[vk]; ok {
+					oldKey := m.events[existingIdx].dedupeKey()
+					delete(m.seenKeys, oldKey)
+					m.events[existingIdx] = ev
+					m.seenKeys[k] = true
+					changedAny = true
+					continue
+				}
+				matchedLegacy := -1
+				if !ev.isLegacyMillisecondAligned() {
+					baseMs := ev.roundedEpochMillis()
+					for _, ms := range []int64{baseMs, baseMs - 1, baseMs + 1} {
+						ck := ev.legacyCoarseKey(ms)
+						if list := legacyBuckets[ck]; len(list) > 0 {
+							matchedLegacy = list[0]
+							if len(list) == 1 {
+								delete(legacyBuckets, ck)
+							} else {
+								legacyBuckets[ck] = list[1:]
+							}
+							break
+						}
+					}
+				}
+				if matchedLegacy >= 0 {
+					oldEv := m.events[matchedLegacy]
+					delete(m.seenKeys, oldEv.dedupeKey())
+					delete(variantIndex, oldEv.variantKey())
+					m.events[matchedLegacy] = ev
+					m.seenKeys[k] = true
+					variantIndex[vk] = matchedLegacy
+					changedAny = true
+				} else {
+					m.seenKeys[k] = true
+					m.events = append(m.events, ev)
+					newIdx := len(m.events) - 1
+					variantIndex[vk] = newIdx
+					if ev.isLegacyMillisecondAligned() {
+						ck := ev.legacyCoarseKey(ev.roundedEpochMillis())
+						legacyBuckets[ck] = append(legacyBuckets[ck], newIdx)
+					}
+					changedAny = true
+				}
+			} else if ev.FK != "" {
+				if existingIdx, ok := variantIndex[ev.variantKey()]; ok && m.events[existingIdx].FK == "" {
+					m.events[existingIdx] = ev
+					changedAny = true
+				}
+			}
 		}
 	}
 
-	if addedAny {
+	if changedAny {
 		m.pruneOldEventsLocked(now)
 		m.hasUnflushedChanges = true
 	}
@@ -1003,16 +1533,24 @@ func (m *AGSafetyAuditMonitor) Flush(now time.Time) {
 	m.saveLedgerLocked(now)
 }
 
-func (m *AGSafetyAuditMonitor) scanCLILogDirLocked(now time.Time) bool {
+func (m *AGSafetyAuditMonitor) scanCLILogDirLocked(now time.Time) []AGSafetyAuditEvent {
 	if strings.TrimSpace(m.cliLogDir) == "" {
-		return false
+		return nil
 	}
 	entries, err := os.ReadDir(m.cliLogDir)
 	if err != nil {
-		return false
+		if _, statErr := os.Stat(m.cliLogDir); errors.Is(statErr, os.ErrNotExist) {
+			for p := range m.cursors {
+				if p != m.desktopLogPath {
+					delete(m.cursors, p)
+				}
+			}
+		}
+		return nil
 	}
 	cutoff := now.Add(-agAuditCLIScanWindowDays * 24 * time.Hour)
-	added := false
+	activePaths := map[string]bool{}
+	var collected []AGSafetyAuditEvent
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
@@ -1028,104 +1566,138 @@ func (m *AGSafetyAuditMonitor) scanCLILogDirLocked(now time.Time) bool {
 		if info.ModTime().Before(cutoff) {
 			continue
 		}
-		if m.scanLogFileLocked(filepath.Join(m.cliLogDir, name), AGAuditCLI) {
-			added = true
+		fullPath := filepath.Join(m.cliLogDir, name)
+		activePaths[fullPath] = true
+		collected = append(collected, m.scanLogFileLocked(fullPath, AGAuditCLI)...)
+	}
+	for p := range m.cursors {
+		if p != m.desktopLogPath && !activePaths[p] {
+			delete(m.cursors, p)
 		}
 	}
-	return added
+	return collected
 }
 
-func (m *AGSafetyAuditMonitor) scanLogFileLocked(path string, source AGSafetyAuditSource) bool {
+func (m *AGSafetyAuditMonitor) scanLogFileLocked(path string, source AGSafetyAuditSource) []AGSafetyAuditEvent {
 	if strings.TrimSpace(path) == "" {
-		return false
+		return nil
 	}
 	info, err := os.Lstat(path)
 	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false
+		return nil
 	}
 	fileSize := info.Size()
 	modTime := info.ModTime()
 
-	cursor, ok := m.cursors[path]
-	if ok && cursor.byteOffset == fileSize && cursor.modTime.Equal(modTime) {
-		return false
+	cursor, hasCursor := m.cursors[path]
+	if hasCursor && cursor.byteOffset == fileSize && cursor.modTime.Equal(modTime) {
+		return nil
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return nil
 	}
 	defer f.Close()
 
-	headFP := readAGHeadFingerprint(f)
-	if !ok || fileSize < cursor.byteOffset || (cursor.byteOffset > 0 && cursor.headFingerprint != headFP) {
+	var headBuf [agAuditHeadFingerprintCap]byte
+	headN, _ := io.ReadFull(f, headBuf[:])
+	if errors.Is(err, io.EOF) {
+		headN = 0
+	}
+	headData := headBuf[:headN]
+
+	headMismatch := false
+	if hasCursor && cursor.byteOffset > 0 && cursor.headFingerprintLength > 0 {
+		compareLen := min(cursor.headFingerprintLength, agAuditHeadFingerprintCap)
+		if len(headData) < compareLen {
+			headMismatch = true
+		} else {
+			headMismatch = fnv1a64(headData[:compareLen]) != cursor.headFingerprint
+		}
+	}
+	upgradedHash := fnv1a64(headData)
+	upgradedLen := len(headData)
+
+	if !hasCursor || fileSize < cursor.byteOffset || headMismatch {
 		cursor = agAuditFileCursor{
-			byteOffset:      0,
-			modTime:         modTime,
-			headFingerprint: headFP,
-			parseState:      NewAGSafetyAuditParseState(),
+			byteOffset:            0,
+			modTime:               modTime,
+			headFingerprint:       upgradedHash,
+			headFingerprintLength: upgradedLen,
+			parseState:            NewAGSafetyAuditParseState(),
 		}
 	}
 
 	if fileSize <= cursor.byteOffset {
 		cursor.modTime = modTime
-		cursor.headFingerprint = headFP
+		cursor.headFingerprint = upgradedHash
+		cursor.headFingerprintLength = upgradedLen
 		m.cursors[path] = cursor
-		return false
+		return nil
 	}
 
 	if _, err := f.Seek(cursor.byteOffset, io.SeekStart); err != nil {
-		return false
+		return nil
 	}
 
 	const chunkSize = 1_048_576
 	buf := make([]byte, chunkSize)
 	offset := cursor.byteOffset
 	parseState := cursor.parseState
-	added := false
+	pendingTail := cursor.pendingTailBytes
+	var collected []AGSafetyAuditEvent
 
 	for offset < fileSize {
 		toRead := chunkSize
 		if rem := fileSize - offset; rem < int64(toRead) {
 			toRead = int(rem)
 		}
-		n, err := io.ReadFull(f, buf[:toRead])
+		n, readErr := io.ReadFull(f, buf[:toRead])
 		if n > 0 {
 			offset += int64(n)
-			parsed := ParseAGSafetyAuditChunk(buf[:n], source, modTime, parseState)
-			for _, ev := range parsed {
-				k := ev.dedupeKey()
-				if !m.seenKeys[k] {
-					m.seenKeys[k] = true
-					m.events = append(m.events, ev)
-					added = true
+			var working []byte
+			if len(pendingTail) == 0 {
+				working = buf[:n]
+			} else {
+				working = make([]byte, len(pendingTail)+n)
+				copy(working, pendingTail)
+				copy(working[len(pendingTail):], buf[:n])
+			}
+
+			// Split strictly at the last newline byte (0x0A) so 1MB boundaries never slice UTF-8 code points.
+			if lastNL := bytes.LastIndexByte(working, '\n'); lastNL >= 0 {
+				completeSlice := working[:lastNL+1]
+				if lastNL+1 < len(working) && len(working)-(lastNL+1) <= agAuditMaxPendingTailBytes {
+					pendingTail = append([]byte(nil), working[lastNL+1:]...)
+				} else {
+					pendingTail = nil
 				}
+				collected = append(collected, ParseAGSafetyAuditChunk(completeSlice, source, modTime, parseState)...)
+			} else if len(working) <= agAuditMaxPendingTailBytes {
+				pendingTail = append([]byte(nil), working...)
+			} else {
+				pendingTail = nil
 			}
 		}
-		if err != nil {
+		if readErr != nil {
 			break
 		}
 	}
 
 	cursor.byteOffset = offset
 	cursor.modTime = modTime
-	cursor.headFingerprint = headFP
+	cursor.headFingerprint = upgradedHash
+	cursor.headFingerprintLength = upgradedLen
+	cursor.pendingTailBytes = pendingTail
 	cursor.parseState = parseState
 	m.cursors[path] = cursor
-	return added
+	return collected
 }
 
-func readAGHeadFingerprint(f *os.File) uint64 {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0
-	}
-	var head [256]byte
-	n, _ := f.Read(head[:])
-	if n == 0 {
-		return 0
-	}
+func fnv1a64(data []byte) uint64 {
 	var h uint64 = 14695981039346656037
-	for _, b := range head[:n] {
+	for _, b := range data {
 		h ^= uint64(b)
 		h *= 1099511628211
 	}
@@ -1185,10 +1757,14 @@ func (m *AGSafetyAuditMonitor) loadLedgerIfNeededLocked(now time.Time) bool {
 	var decoded agAuditLedgerFile
 	if err := json.Unmarshal(data, &decoded); err == nil && decoded.Version > 0 {
 		if decoded.Version == 1 {
-			m.events = decoded.Events
-			m.seenKeys = make(map[string]bool, len(decoded.Events))
-			for _, ev := range decoded.Events {
+			deduped, removed := DeduplicateAGLegacyMillisecondEvents(decoded.Events)
+			m.events = deduped
+			m.seenKeys = make(map[string]bool, len(deduped))
+			for _, ev := range deduped {
 				m.seenKeys[ev.dedupeKey()] = true
+			}
+			if removed > 0 || decoded.DedupeRev < 2 {
+				m.hasUnflushedChanges = true
 			}
 			m.loadedLedger = true
 			return true
@@ -1220,6 +1796,7 @@ func (m *AGSafetyAuditMonitor) saveLedgerLocked(now time.Time) {
 	payload := agAuditLedgerFile{
 		Version:   1,
 		UpdatedAt: now.UTC(),
+		DedupeRev: 2,
 		Events:    m.events,
 	}
 	data, err := json.Marshal(payload)

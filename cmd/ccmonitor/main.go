@@ -190,6 +190,9 @@ func (a *application) openSettingsAt(tab appui.SettingsTab, expandUpdate bool) {
 	if a.panel != nil {
 		a.panel.Close()
 	}
+	if a.store != nil {
+		a.store.RefreshAGPluginStatus()
+	}
 	if expandUpdate {
 		a.settingsModel.OpenUpdateSection()
 	} else {

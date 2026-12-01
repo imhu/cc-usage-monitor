@@ -95,10 +95,13 @@ type ViewState struct {
 
 	// App updater
 	Update UpdateViewState
+
+	// Antigravity 2.0 sidebar plugin
+	AGPlugin AGPluginViewState
 }
 
 // ActiveSpeedModel returns the model currently displayed for output speed,
-// preferring user choice, then sticky auto-default, then highest-output model.
+// preferring explicit user inspection choice, then active model, then the latest active model.
 func (st ViewState) ActiveSpeedModel(models []core.ModelSpeed) *core.ModelSpeed {
 	for _, id := range []string{st.SpeedModelID, st.SpeedDefaultID} {
 		if id == "" {
@@ -110,10 +113,7 @@ func (st ViewState) ActiveSpeedModel(models []core.ModelSpeed) *core.ModelSpeed 
 			}
 		}
 	}
-	if len(models) > 0 {
-		return &models[0]
-	}
-	return nil
+	return core.LatestActiveModel(models)
 }
 
 type persistedState struct {
@@ -200,6 +200,7 @@ type Store struct {
 	agQuotaEstimator          *core.AGQuotaEstimator
 	agSafetyAudit             *core.AGSafetyAuditMonitor
 	agSafetyAuditDir          string
+	agRunningDetector         *core.AGRunningAgentDetector
 	agSyncer                  *AGSilentSyncer
 	agLocal                   core.AGLocalUsageReport
 	agOfficial                core.AGOfficialQuotaReport
@@ -240,6 +241,18 @@ type Store struct {
 	updateAPIURL      string
 	targetExeOverride string
 	onRelaunch        func()
+
+	// Antigravity 2.0 sidebar plugin state
+	agPluginStatus       AGPluginStatusKind
+	agPluginInstalled    bool
+	agPluginInstalledVer string
+	agPluginLatestVer    string
+	agPluginNodeOK       bool
+	agPluginNodeVer      string
+	agPluginNodeMajor    int
+	agPluginMessage      string
+	agPluginAPIURL       string
+	agPluginDirOverride  string
 }
 
 func NewStore(onChange func()) *Store {
@@ -418,7 +431,10 @@ func (s *Store) Start() {
 	// 7. Background GitHub Release update check (ETag-cached, every 6h)
 	go s.startUpdateScheduler()
 
-	// 8. System wake listener to pause & cleanly resync after Windows sleep/resume
+	// 8. Refresh local Antigravity 2.0 plugin install & Node.js runtime state
+	s.RefreshAGPluginStatus()
+
+	// 9. System wake listener to pause & cleanly resync after Windows sleep/resume
 	platform.StartPowerWakeWatcher(s.ctx, s.OnSystemWake)
 }
 
@@ -589,6 +605,8 @@ func (s *Store) RebuildIndex() {
 	go func() {
 		s.mu.Lock()
 		s.index = core.NewUsageIndex()
+		s.speedModelID = ""
+		s.speedDefaultID = ""
 		s.phase = PhaseIndexing
 		s.indexProgress = 0
 		roots := platform.ClaudeProjectRoots(s.prefs.ClaudeConfigDir, s.prefs.CustomDataDir)
@@ -1788,20 +1806,23 @@ func (s *Store) updateSpeedLogLocked(now time.Time) {
 	s.speedLog = s.index.SpeedLog()
 	nowSec := float64(now.Unix()) + float64(now.Nanosecond())/1e9
 	models := s.speedLog.Models(nowSec)
-	stillPresent := false
-	if s.speedDefaultID != "" {
+	latest := ""
+	if m := core.LatestActiveModel(models); m != nil {
+		latest = m.ID()
+	}
+	prevDefault := s.speedDefaultID
+	s.speedDefaultID = latest
+
+	if s.speedModelID != "" {
+		manualPresent := false
 		for _, m := range models {
-			if m.ID() == s.speedDefaultID {
-				stillPresent = true
+			if m.ID() == s.speedModelID {
+				manualPresent = true
 				break
 			}
 		}
-	}
-	if !stillPresent {
-		if len(models) > 0 {
-			s.speedDefaultID = models[0].ID()
-		} else {
-			s.speedDefaultID = ""
+		if latest == "" || latest != prevDefault || s.speedModelID == latest || !manualPresent {
+			s.speedModelID = ""
 		}
 	}
 }
@@ -1997,23 +2018,21 @@ func (s *Store) CycleSpeedModel(models []core.ModelSpeed) {
 	}
 	s.mu.Lock()
 	idx := 0
-	found := false
-	for _, id := range []string{s.speedModelID, s.speedDefaultID} {
-		if id == "" {
-			continue
-		}
+	if cur := (ViewState{SpeedModelID: s.speedModelID, SpeedDefaultID: s.speedDefaultID}).ActiveSpeedModel(models); cur != nil {
+		curID := cur.ID()
 		for i, m := range models {
-			if m.ID() == id {
+			if m.ID() == curID {
 				idx = i
-				found = true
 				break
 			}
 		}
-		if found {
-			break
-		}
 	}
-	s.speedModelID = models[(idx+1)%len(models)].ID()
+	nextID := models[(idx+1)%len(models)].ID()
+	if nextID == s.speedDefaultID {
+		s.speedModelID = ""
+	} else {
+		s.speedModelID = nextID
+	}
 	s.mu.Unlock()
 	s.notify()
 }
@@ -2117,6 +2136,7 @@ func (s *Store) ViewState() ViewState {
 		FXRates:             fxRates,
 		AG:                  s.agViewStateLocked(),
 		Update:              s.updateViewStateLocked(),
+		AGPlugin:            s.agPluginViewStateLocked(),
 	}
 }
 

@@ -28,14 +28,15 @@ type AGQuotaSample struct {
 }
 
 type agQuotaWindowState struct {
-	ResetEpoch   float64         `json:"resetEpoch"`
-	Samples      []AGQuotaSample `json:"samples"`
-	PriorCostUSD *float64        `json:"priorCostUSD,omitempty"`
-	PriorTokens  *int64          `json:"priorTokens,omitempty"`
-	LastUsed     float64         `json:"lastUsed"`
-	LastRequests int             `json:"lastRequests"`
-	LastCostUSD  float64         `json:"lastCostUSD"`
-	LastTokens   int64           `json:"lastTokens"`
+	ResetEpoch              float64         `json:"resetEpoch"`
+	Samples                 []AGQuotaSample `json:"samples"`
+	PriorCostUSD            *float64        `json:"priorCostUSD,omitempty"`
+	PriorTokens             *int64          `json:"priorTokens,omitempty"`
+	LastUsed                float64         `json:"lastUsed"`
+	LastRequests            int             `json:"lastRequests"`
+	LastCostUSD             float64         `json:"lastCostUSD"`
+	LastTokens              int64           `json:"lastTokens"`
+	AwaitingPostBounceSlope bool            `json:"awaitingPostBounceSlope,omitempty"`
 }
 
 type agQuotaCalibrationFile struct {
@@ -259,6 +260,7 @@ func (e *AGQuotaEstimator) ObserveAndEstimateWeekly(
 		state.LastRequests = 0
 		state.LastCostUSD = 0
 		state.LastTokens = 0
+		state.AwaitingPostBounceSlope = false
 		dirty = true
 	} else if recordObservation && resetEpoch > 0 && state.ResetEpoch == 0 {
 		state.ResetEpoch = resetEpoch
@@ -266,7 +268,6 @@ func (e *AGQuotaEstimator) ObserveAndEstimateWeekly(
 	}
 
 	var liveSample *AGQuotaSample
-	didMidCycleBounce := false
 	if isFinitePos(usedFraction) && usedFraction <= 1.0 && isFinitePos(spentCostUSD) {
 		sample := AGQuotaSample{
 			U:        usedFraction,
@@ -278,8 +279,9 @@ func (e *AGQuotaEstimator) ObserveAndEstimateWeekly(
 		if recordObservation {
 			n := len(state.Samples)
 			if n > 0 && sample.U < state.Samples[n-1].U-agQuotaMidCycleBounceDelta {
+				// Mid-cycle bounce: restart slope sampling and persist suppression until multi-point slope forms.
 				state.Samples = []AGQuotaSample{sample}
-				didMidCycleBounce = true
+				state.AwaitingPostBounceSlope = true
 				dirty = true
 			} else if n == 0 || (sample.U >= state.Samples[n-1].U+agQuotaSampleMinStep && sample.CostUSD >= state.Samples[n-1].CostUSD) {
 				state.Samples = append(state.Samples, sample)
@@ -299,11 +301,6 @@ func (e *AGQuotaEstimator) ObserveAndEstimateWeekly(
 		}
 	}
 
-	e.windows[key] = state
-	if dirty && canPersist && !e.readOnlyFutureVersion {
-		e.saveLocked()
-	}
-
 	var slopeCost *float64
 	var activeCostEst, activeTokEst *float64
 	if liveSample != nil {
@@ -312,22 +309,35 @@ func (e *AGQuotaEstimator) ObserveAndEstimateWeekly(
 			liveArg = liveSample
 		}
 		slopeCost = ComputeAGTheilSenSlope(state.Samples, liveArg, agQuotaSlopeMinSpan, agQuotaSlopeMinPairDu, func(s AGQuotaSample) float64 { return s.CostUSD })
+		if slopeCost != nil && state.AwaitingPostBounceSlope {
+			state.AwaitingPostBounceSlope = false
+			dirty = true
+		}
 		if slopeCost != nil {
 			v := *slopeCost
 			activeCostEst = &v
-		} else if !didMidCycleBounce {
+		} else if !state.AwaitingPostBounceSlope {
 			v := liveSample.CostUSD / liveSample.U
-			activeCostEst = &v
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				activeCostEst = &v
+			}
 		}
 
 		slopeTok := ComputeAGTheilSenSlope(state.Samples, liveArg, agQuotaSlopeMinSpan, agQuotaSlopeMinPairDu, func(s AGQuotaSample) float64 { return float64(s.Tokens) })
 		if slopeTok != nil {
 			v := *slopeTok
 			activeTokEst = &v
-		} else if !didMidCycleBounce {
+		} else if !state.AwaitingPostBounceSlope {
 			v := float64(liveSample.Tokens) / liveSample.U
-			activeTokEst = &v
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				activeTokEst = &v
+			}
 		}
+	}
+
+	e.windows[key] = state
+	if dirty && canPersist && !e.readOnlyFutureVersion {
+		e.saveLocked()
 	}
 
 	// Case 1: Warm-start (historical prior available)

@@ -824,4 +824,16 @@ func TestAntigravityRunningAgentsAndSafetyAuditRender(t *testing.T) {
 	if !ft.HasText("审查") || !ft.HasText("429!") {
 		t.Errorf("AG floating pill missing safety audit / running agent metrics; got %q", ft.Texts())
 	}
+
+	// Verify Settings > General renders Antigravity 2.0 Sidebar Plugin install guide card
+	set := NewSettingsModel(store, SettingsActions{})
+	st := ui.NewTesterWith(set.View, 540, 820, ui.TesterOptions{Dark: true})
+	if err := st.Click("通用"); err != nil {
+		t.Fatalf("click General tab failed: %v", err)
+	}
+	for _, want := range []string{"Antigravity 2.0 侧边栏插件", "一键安装插件", "手动下载"} {
+		if !st.HasText(want) {
+			t.Errorf("Settings > General missing plugin guide %q; got %q", want, st.Texts())
+		}
+	}
 }

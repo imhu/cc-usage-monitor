@@ -636,3 +636,58 @@ func TestComputeSpeedRateMedianResistance(t *testing.T) {
 		t.Fatalf("expected median speed 85.0 tok/s, got %v (rate=%+v)", rate.TokensPerSecond(), rate)
 	}
 }
+
+func TestSpeedLogLatestActiveModelAndSidechain(t *testing.T) {
+	now := 1000.0
+	log := SpeedLog{
+		Requests: []TimedRequest{
+			{ID: 1, Model: "Opus 5.5", Start: 800, End: 810, Output: 1000},
+			{ID: 2, Model: "Sonnet 4.6", Start: 820, End: 830, Output: 200},
+			{ID: 3, Model: "Haiku 4.5", Start: 840, End: 850, Output: 3000, IsSidechain: true},
+		},
+		Pending: []PendingRequest{
+			{ID: "sub-p", Model: "Haiku 4.5", Start: 860, IsSidechain: true},
+		},
+	}
+	models := log.Models(now)
+	active := LatestActiveModel(models)
+	if active == nil || active.ID() != "Sonnet 4.6" {
+		t.Fatalf("expected LatestActiveModel to ignore sidechain and pick Sonnet 4.6, got %+v", active)
+	}
+
+	// Sidechain-only log falls back to the latest sidechain model.
+	sideOnly := SpeedLog{
+		Requests: []TimedRequest{
+			{ID: 1, Model: "Haiku 4.5", Start: 840, End: 850, Output: 300, IsSidechain: true},
+		},
+	}
+	if got := sideOnly.LatestActiveModelID(now); got != "Haiku 4.5" {
+		t.Fatalf("expected sidechain-only fallback Haiku 4.5, got %q", got)
+	}
+
+	// Unlabeled pending request attaches to existing fast-mode group when fast was most recently used.
+	fastLog := SpeedLog{
+		Requests: []TimedRequest{
+			{ID: 1, Model: "Opus 5.5", IsFast: false, Start: 700, End: 710, Output: 500},
+			{ID: 2, Model: "Opus 5.5", IsFast: true, Start: 800, End: 810, Output: 400},
+		},
+		Pending: []PendingRequest{
+			{ID: "p-fast", Model: "Opus 5.5", Start: 820},
+		},
+	}
+	fastModels := fastLog.Models(now)
+	if len(fastModels) != 2 {
+		t.Fatalf("expected 2 groups (Opus 5.5 and Opus 5.5|fast), got %+v", fastModels)
+	}
+	if got := LatestActiveModel(fastModels); got == nil || got.ID() != "Opus 5.5|fast" {
+		t.Fatalf("expected Opus 5.5|fast active with attached pending, got %+v", got)
+	}
+	for _, m := range fastModels {
+		if m.ID() == "Opus 5.5" && len(m.Pending) != 0 {
+			t.Fatalf("expected regular Opus 5.5 to have 0 pending requests, got %+v", m.Pending)
+		}
+		if m.ID() == "Opus 5.5|fast" && len(m.Pending) != 1 {
+			t.Fatalf("expected Opus 5.5|fast to receive unlabeled pending request, got %+v", m.Pending)
+		}
+	}
+}

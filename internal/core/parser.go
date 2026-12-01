@@ -24,9 +24,11 @@ type ParsedUsage struct {
 }
 
 type RequestStart struct {
-	ID    string
-	Time  float64
-	Model string
+	ID          string
+	Time        float64
+	Model       string
+	IsFast      bool
+	IsSidechain bool
 }
 
 type EventKind uint8
@@ -119,11 +121,13 @@ type titleRow struct {
 }
 
 type requestRow struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	Timestamp string `json:"timestamp"`
-	Params    *struct {
+	Type        string `json:"type"`
+	ID          string `json:"id"`
+	Timestamp   string `json:"timestamp"`
+	IsSidechain bool   `json:"isSidechain"`
+	Params      *struct {
 		Model string `json:"model"`
+		Speed string `json:"speed"`
 	} `json:"params"`
 }
 
@@ -169,12 +173,20 @@ func parseJSONLLine(line []byte) (ParsedEvent, bool) {
 		if json.Unmarshal(line, &r) == nil && r.Type == "api-request" && r.ID != "" {
 			if ts, ok := ParseTimestamp(r.Timestamp); ok {
 				model := ""
+				isFast := false
 				if r.Params != nil {
 					model = r.Params.Model
+					isFast = r.Params.Speed == "fast"
 				}
 				return ParsedEvent{
-					Kind:  EventRequestStarted,
-					Start: RequestStart{ID: r.ID, Time: ts, Model: model},
+					Kind: EventRequestStarted,
+					Start: RequestStart{
+						ID:          r.ID,
+						Time:        ts,
+						Model:       model,
+						IsFast:      isFast,
+						IsSidechain: r.IsSidechain,
+					},
 				}, true
 			}
 		}

@@ -241,6 +241,12 @@ func AGPriceForAt(model string, at time.Time) *AGModelPrice {
 	if strings.HasPrefix(key, "gemini 3.5 flash lite") {
 		return ret(AGModelPrice{InputPerMillion: 0.30, CacheReadPerMillion: 0.03, OutputPerMillion: 2.50})
 	}
+	if strings.HasPrefix(key, "model tier flash lite") {
+		return ret(AGModelPrice{InputPerMillion: 0.30, CacheReadPerMillion: 0.03, OutputPerMillion: 2.50})
+	}
+	if key == "model tier flash" || strings.HasPrefix(key, "model tier flash ") {
+		return ret(AGModelPrice{InputPerMillion: 0.50, CacheReadPerMillion: 0.05, OutputPerMillion: 3.00})
+	}
 	if strings.HasPrefix(key, "gemini 3.1 flash lite") {
 		return ret(AGModelPrice{InputPerMillion: 0.25, CacheReadPerMillion: 0.025, OutputPerMillion: 1.50})
 	}

@@ -304,6 +304,7 @@ func (s *Store) runInstallAvailableUpdate() {
 	proxyURL := s.effectiveProxyLocked()
 	zh := s.prefs.IsChinese()
 	targetExe := s.targetExeOverride
+	enforceGitHubHost := strings.TrimSpace(s.updateAPIURL) == ""
 	relCopy := *rel
 	s.updateStatus = UpdateDownloading
 	s.updateProgress = 0
@@ -332,6 +333,17 @@ func (s *Store) runInstallAvailableUpdate() {
 		s.notify()
 	}
 
+	if enforceGitHubHost {
+		if err := core.ValidateTrustedGitHubURL(relCopy.AssetURL); err != nil {
+			fail("更新包下载链接未通过可信域名校验", "Untrusted release asset URL", err)
+			return
+		}
+		if err := core.ValidateTrustedGitHubURL(relCopy.ChecksumsURL); err != nil {
+			fail("校验文件下载链接未通过可信域名校验", "Untrusted checksums URL", err)
+			return
+		}
+	}
+
 	tmpDir, err := os.MkdirTemp("", "ccmonitor-update-*")
 	if err != nil {
 		fail("创建临时目录失败", "Create temp dir failed", err)
@@ -341,6 +353,14 @@ func (s *Store) runInstallAvailableUpdate() {
 
 	zipPath := filepath.Join(tmpDir, relCopy.AssetName)
 	client := core.BuildHTTPClient(proxyURL, "tcp4", 5*time.Minute)
+	if enforceGitHubHost {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return core.ValidateTrustedGitHubURL(req.URL.String())
+		}
+	}
 	gotHash, err := s.downloadUpdateZip(uctx, client, relCopy.AssetURL, zipPath, relCopy.AssetSize)
 	if err != nil {
 		fail("下载更新包失败", "Download failed", err)

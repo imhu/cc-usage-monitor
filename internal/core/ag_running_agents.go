@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,35 +55,86 @@ func (s AGRunningAgentSummary) AllAgents() []AGRunningAgentInfo {
 	return all
 }
 
-// DetectAGRunningAgents queries local conversation_summaries.db SQLite databases
-// strictly read-only to find running top-level agents and their active subagent counts.
-func DetectAGRunningAgents(desktopDBPath, cliDBPath string, desktopAlive, cliAlive bool, now time.Time) AGRunningAgentSummary {
-	var res AGRunningAgentSummary
-	if desktopAlive && strings.TrimSpace(desktopDBPath) != "" {
-		res.DesktopAgents = queryAGRunningAgents(desktopDBPath, AGAgentDesktop, now, 6*time.Hour)
-	}
-	if cliAlive && strings.TrimSpace(cliDBPath) != "" {
-		res.CLIAgents = queryAGRunningAgents(cliDBPath, AGAgentCLI, now, 6*time.Hour)
-	}
-	return res
+// AGRunningAgentDetector queries desktop and CLI conversation_summaries.db strictly read-only
+// and caches the previous snapshot per source so transient SQLITE_BUSY contention does not flicker to 0.
+type AGRunningAgentDetector struct {
+	mu                sync.Mutex
+	lastDesktopAgents []AGRunningAgentInfo
+	lastCLIAgents     []AGRunningAgentInfo
 }
 
-func queryAGRunningAgents(dbPath string, source AGRunningAgentSource, now time.Time, maxStale time.Duration) []AGRunningAgentInfo {
+func NewAGRunningAgentDetector() *AGRunningAgentDetector {
+	return &AGRunningAgentDetector{}
+}
+
+func (d *AGRunningAgentDetector) Detect(desktopDBPath, cliDBPath string, desktopAlive, cliAlive bool, now time.Time) AGRunningAgentSummary {
+	var desktop, cli []AGRunningAgentInfo
+
+	if !desktopAlive || strings.TrimSpace(desktopDBPath) == "" {
+		d.mu.Lock()
+		d.lastDesktopAgents = nil
+		d.mu.Unlock()
+	} else {
+		list, ok := queryAGRunningAgents(desktopDBPath, AGAgentDesktop, now, 6*time.Hour)
+		d.mu.Lock()
+		if ok {
+			d.lastDesktopAgents = list
+			desktop = list
+		} else {
+			desktop = d.lastDesktopAgents
+		}
+		d.mu.Unlock()
+	}
+
+	if !cliAlive || strings.TrimSpace(cliDBPath) == "" {
+		d.mu.Lock()
+		d.lastCLIAgents = nil
+		d.mu.Unlock()
+	} else {
+		list, ok := queryAGRunningAgents(cliDBPath, AGAgentCLI, now, 6*time.Hour)
+		d.mu.Lock()
+		if ok {
+			d.lastCLIAgents = list
+			cli = list
+		} else {
+			cli = d.lastCLIAgents
+		}
+		d.mu.Unlock()
+	}
+
+	return AGRunningAgentSummary{
+		DesktopAgents: desktop,
+		CLIAgents:     cli,
+	}
+}
+
+// DetectAGRunningAgents performs a stateless one-shot read-only query.
+func DetectAGRunningAgents(desktopDBPath, cliDBPath string, desktopAlive, cliAlive bool, now time.Time) AGRunningAgentSummary {
+	return NewAGRunningAgentDetector().Detect(desktopDBPath, cliDBPath, desktopAlive, cliAlive, now)
+}
+
+func queryAGRunningAgents(dbPath string, source AGRunningAgentSource, now time.Time, maxStale time.Duration) ([]AGRunningAgentInfo, bool) {
 	info, err := os.Lstat(dbPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-		return nil
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true
+		}
+		return nil, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+		return nil, true
 	}
 
 	db, err := sql.Open("sqlite", sqliteReadOnlyURI(dbPath))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
 	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer tx.Rollback()
 
@@ -93,7 +146,7 @@ func queryAGRunningAgents(dbPath string, source AGRunningAgentSource, now time.T
 	`
 	rows, err := tx.Query(query)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	defer rows.Close()
 
@@ -133,8 +186,11 @@ func queryAGRunningAgents(dbPath string, source AGRunningAgentSource, now time.T
 			modAt:    modPtr,
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, false
+	}
 	if len(collected) == 0 {
-		return nil
+		return nil, true
 	}
 
 	var topLevel []rawRow
@@ -186,10 +242,11 @@ func queryAGRunningAgents(dbPath string, source AGRunningAgentSource, now time.T
 			LastModifiedAt: r.modAt,
 		})
 	}
-	return out
+	return out, true
 }
 
-// ParseSQLiteAGTimestamp parses timestamps such as `2026-11-28 07:34:08.83818+00:00` or RFC3339.
+// ParseSQLiteAGTimestamp parses timestamps such as `2026-11-28 07:34:08.83818+00:00`,
+// RFC3339, or timezone-less SQLite `CURRENT_TIMESTAMP` strings.
 func ParseSQLiteAGTimestamp(raw string) (time.Time, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -200,6 +257,20 @@ func ParseSQLiteAGTimestamp(raw string) (time.Time, bool) {
 	}
 	if t, ok := ParseAGISO8601(trimmed); ok {
 		return t, true
+	}
+	// Strip fractional seconds for fallback timezone-less SQLite timestamps.
+	noFrac := trimmed
+	if dotIdx := strings.IndexByte(noFrac, '.'); dotIdx >= 0 {
+		end := dotIdx + 1
+		for end < len(noFrac) && noFrac[end] >= '0' && noFrac[end] <= '9' {
+			end++
+		}
+		noFrac = noFrac[:dotIdx] + noFrac[end:]
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		if t, err := time.ParseInLocation(layout, noFrac, time.Local); err == nil {
+			return t.UTC(), true
+		}
 	}
 	return time.Time{}, false
 }

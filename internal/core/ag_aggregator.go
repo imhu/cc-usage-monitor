@@ -354,16 +354,24 @@ func SummarizeAGGeminiWeekUntil(records []AGTranscriptRecord, now time.Time, off
 }
 
 func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
-	var uncached, cacheRead, output int64
-	var costUSD, savingsUSD float64
+	var uncached, cacheRead, output, geminiUncached int64
+	var costUSD, savingsUSD, geminiCostUSD float64
 	unpricedMap := map[string]bool{}
 
 	for _, r := range records {
 		uncached += r.InputTokens
 		cacheRead += r.CacheReadTokens
 		output += r.OutputTokens
+		isGemini := IsGeminiQuotaFamily(r.Model)
+		if isGemini {
+			geminiUncached += r.InputTokens
+		}
 		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
-			costUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			recCost := p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			costUSD += recCost
+			if isGemini {
+				geminiCostUSD += recCost
+			}
 			savingsUSD += p.CacheSavingsUSD(r.CacheReadTokens, r.InputTokens)
 		} else {
 			unpricedMap[r.Model] = true
@@ -377,13 +385,15 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 	sort.Strings(unpriced)
 
 	return AGUsageWindowSummary{
-		UncachedInputTokens: uncached,
-		CacheReadTokens:     cacheRead,
-		OutputTokens:        output,
-		RequestCount:        len(records),
-		EstimatedCostUSD:    costUSD,
-		CacheSavingsUSD:     savingsUSD,
-		UnpricedModels:      unpriced,
+		UncachedInputTokens:       uncached,
+		CacheReadTokens:           cacheRead,
+		OutputTokens:              output,
+		RequestCount:              len(records),
+		EstimatedCostUSD:          costUSD,
+		CacheSavingsUSD:           savingsUSD,
+		UnpricedModels:            unpriced,
+		GeminiCostUSD:             geminiCostUSD,
+		GeminiUncachedInputTokens: geminiUncached,
 	}
 }
 

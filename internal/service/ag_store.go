@@ -70,6 +70,9 @@ func (s *Store) ensureAGLocked() {
 		)
 		s.agSafetyAuditDir = cliLogDir
 	}
+	if s.agRunningDetector == nil {
+		s.agRunningDetector = core.NewAGRunningAgentDetector()
+	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	if s.agIndex == nil {
 		s.agIndex = core.NewAGTranscriptIndex(brainDir)
@@ -90,6 +93,9 @@ func (s *Store) agBridgeInstallerLocked() core.AGBridgeInstaller {
 }
 
 func (s *Store) agViewStateLocked() AGViewState {
+	if s.agRunningDetector == nil {
+		s.agRunningDetector = core.NewAGRunningAgentDetector()
+	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	cliDir := platform.AGCLIConfigDir(s.prefs.AGCLIConfigDir)
 	snapPath := filepath.Join(cliDir, "usage-monitor-snapshot.json")
@@ -217,6 +223,9 @@ func (s *Store) startAGWatchers() {
 	}
 	wctx, wcancel := context.WithCancel(s.ctx)
 	s.agWatchCancel = wcancel
+	if s.agRunningDetector == nil {
+		s.agRunningDetector = core.NewAGRunningAgentDetector()
+	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	cliDir := platform.AGCLIConfigDir(s.prefs.AGCLIConfigDir)
 	credScopePath := s.agCredScopePathLocked()
@@ -376,7 +385,7 @@ func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, est
 	return official, local, execState, weeklyEst, activeEmail, isFiltered
 }
 
-func detectAGRunningAgentsFromProcs(procs []platform.ClaudeTask, brainDir, cliDir string, now time.Time) core.AGRunningAgentSummary {
+func detectAGRunningAgentsFromProcs(detector *core.AGRunningAgentDetector, procs []platform.ClaudeTask, brainDir, cliDir string, now time.Time) core.AGRunningAgentSummary {
 	desktopAlive, cliAlive := false, false
 	for _, p := range procs {
 		switch p.Name {
@@ -386,10 +395,19 @@ func detectAGRunningAgentsFromProcs(procs []platform.ClaudeTask, brainDir, cliDi
 			cliAlive = true
 		}
 	}
-	if !desktopAlive && !cliAlive {
-		return core.AGRunningAgentSummary{}
+	if detector == nil {
+		if !desktopAlive && !cliAlive {
+			return core.AGRunningAgentSummary{}
+		}
+		return core.DetectAGRunningAgents(
+			platform.AGDesktopSummaryDBPath(brainDir),
+			platform.AGCLISummaryDBPath(cliDir),
+			desktopAlive,
+			cliAlive,
+			now,
+		)
 	}
-	return core.DetectAGRunningAgents(
+	return detector.Detect(
 		platform.AGDesktopSummaryDBPath(brainDir),
 		platform.AGCLISummaryDBPath(cliDir),
 		desktopAlive,
@@ -460,6 +478,7 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	idx := s.agIndex
 	estimator := s.agQuotaEstimator
 	auditMon := s.agSafetyAudit
+	detector := s.agRunningDetector
 	inst := s.agBridgeInstallerLocked()
 	customCLI := s.prefs.AGAgyCLIPath
 	customBrain := s.prefs.AGBrainDir
@@ -476,7 +495,7 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	cliPath := platform.LocateAgyBinary(customCLI)
 	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
 	procs := platform.ListAntigravityProcesses()
-	runningAgents := detectAGRunningAgentsFromProcs(procs, customBrain, customCLIDir, now)
+	runningAgents := detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLIDir, now)
 
 	var safetyReport core.AGSafetyAuditReport
 	if needAudit && auditMon != nil {
@@ -764,6 +783,7 @@ func (s *Store) RefreshAntigravityLocal() {
 	idx := s.agIndex
 	estimator := s.agQuotaEstimator
 	auditMon := s.agSafetyAudit
+	detector := s.agRunningDetector
 	inst := s.agBridgeInstallerLocked()
 	customBrain := s.prefs.AGBrainDir
 	customCLIDir := s.prefs.AGCLIConfigDir
@@ -774,7 +794,7 @@ func (s *Store) RefreshAntigravityLocal() {
 	now := time.Now()
 	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
 	procs := platform.ListAntigravityProcesses()
-	runningAgents := detectAGRunningAgentsFromProcs(procs, customBrain, customCLIDir, now)
+	runningAgents := detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLIDir, now)
 
 	var safetyReport core.AGSafetyAuditReport
 	if needAudit && auditMon != nil {
