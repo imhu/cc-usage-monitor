@@ -7,20 +7,26 @@ import (
 	"time"
 )
 
+const AGMaxTelemetryDurationMs = int64(3_600_000)
+
 // AGTranscriptRecord represents a parsed model-response record from
-// ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl.
+// ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl
+// (or ~/.gemini/antigravity-cli/brain/...).
 type AGTranscriptRecord struct {
 	Timestamp       time.Time
 	Model           string
 	InputTokens     int64
 	CacheReadTokens int64
 	OutputTokens    int64
+	ThinkingTokens  int64
 	ConversationID  string
 	StepIndex       int
 	HasStepIndex    bool
+	HasTTFT         bool
 	TTFTMs          int64
 	DurationMs      int64
 	DecodeMs        int64
+	StreamingMs     int64
 }
 
 func (r AGTranscriptRecord) TotalInputTokens() int64 {
@@ -35,6 +41,7 @@ type AGUsageWindowSummary struct {
 	UncachedInputTokens       int64
 	CacheReadTokens           int64
 	OutputTokens              int64
+	ThinkingTokens            int64
 	RequestCount              int
 	EstimatedCostUSD          float64
 	CacheSavingsUSD           float64
@@ -70,6 +77,7 @@ type AGModelUsageSummary struct {
 	UncachedInputTokens int64
 	CacheReadTokens     int64
 	OutputTokens        int64
+	ThinkingTokens      int64
 	RequestCount        int
 	EstimatedCostUSD    *float64
 	CacheSavingsUSD     *float64
@@ -110,11 +118,19 @@ func (d AGDailyUsagePoint) TotalTokens() int64 {
 }
 
 type AGBillingPeriodInfo struct {
-	Start         time.Time
-	End           time.Time
-	CurrentDay    int
-	TotalDays     int
-	RemainingDays int
+	Start            time.Time
+	End              time.Time
+	CurrentDay       int
+	TotalDays        int
+	RemainingDays    int
+	ElapsedDaysExact float64
+}
+
+type AGSpendProjection struct {
+	CostUSD          float64
+	Tokens           int64
+	RemainingCostUSD float64
+	IsRunRate        bool
 }
 
 type AGSpeedSample struct {
@@ -139,6 +155,8 @@ type AGSpeedSnapshot struct {
 	IsRecentlyActive   bool
 	LastResponseAgeSec *float64
 	MedianTTFTMs       *int64
+	AverageTTFTMs      *float64
+	ExactSampleCount   int
 	IsExact            bool
 }
 
@@ -176,6 +194,8 @@ type AGLocalUsageReport struct {
 	ConversationCount  int
 	TotalRecords       int
 	UpdatedAt          time.Time
+	Trailing7dCostUSD  float64
+	Trailing7dTokens   int64
 }
 
 func (r AGLocalUsageReport) SummaryFor(span CostSpan) AGUsageWindowSummary {

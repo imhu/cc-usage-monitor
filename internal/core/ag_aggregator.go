@@ -10,6 +10,23 @@ func AggregateAGUsage(records []AGTranscriptRecord, conversationCount int, now t
 	return AggregateAGUsageWithWindows(records, conversationCount, now, nil, officialWeeklyReset, billingDay)
 }
 
+func advanceAGWeeklyReset(reset time.Time, now time.Time) time.Time {
+	if reset.After(now) {
+		return reset
+	}
+	const weekDur = 7 * 24 * time.Hour
+	elapsed := now.Sub(reset)
+	steps := int(elapsed/weekDur) + 1
+	if steps < 1 {
+		steps = 1
+	}
+	candidate := reset.Add(time.Duration(steps) * weekDur)
+	for !candidate.After(now) {
+		candidate = candidate.Add(weekDur)
+	}
+	return candidate
+}
+
 func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount int, now time.Time, officialFiveHourReset, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
 	loc := now.Location()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
@@ -21,9 +38,10 @@ func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount
 	}
 
 	var weekStart, weekEnd time.Time
-	if officialWeeklyReset != nil && officialWeeklyReset.After(now) {
-		weekStart = officialWeeklyReset.Add(-7 * 24 * time.Hour)
-		weekEnd = officialWeeklyReset.Add(-time.Second)
+	if officialWeeklyReset != nil {
+		nextReset := advanceAGWeeklyReset(*officialWeeklyReset, now)
+		weekStart = nextReset.Add(-7 * 24 * time.Hour)
+		weekEnd = nextReset.Add(-time.Second)
 	} else {
 		weekStart = now.Add(-7 * 24 * time.Hour)
 		weekEnd = now
@@ -39,7 +57,8 @@ func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount
 		monthStartForRecords = monthBoundsStart
 	}
 
-	var todayRecs, fiveHourRecs, weekRecs, monthRecs, allValidRecs []AGTranscriptRecord
+	trailing7dStart := now.Add(-7 * 24 * time.Hour)
+	var todayRecs, fiveHourRecs, weekRecs, trailing7dRecs, monthRecs, allValidRecs []AGTranscriptRecord
 	var earliest *time.Time
 	ctxCutoff := now.Add(-6 * time.Hour)
 	var latestCtxRec *AGTranscriptRecord
@@ -67,10 +86,15 @@ func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount
 		if !r.Timestamp.Before(weekStart) {
 			weekRecs = append(weekRecs, r)
 		}
+		if !r.Timestamp.Before(trailing7dStart) {
+			trailing7dRecs = append(trailing7dRecs, r)
+		}
 		if !r.Timestamp.Before(monthStartForRecords) {
 			monthRecs = append(monthRecs, r)
 		}
 	}
+
+	trailing7dSummary := summarizeAGRecords(trailing7dRecs)
 
 	var latestContext *AGContextEstimate
 	if latestCtxRec != nil {
@@ -107,6 +131,135 @@ func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount
 		ConversationCount:  conversationCount,
 		TotalRecords:       len(records),
 		UpdatedAt:          now,
+		Trailing7dCostUSD:  trailing7dSummary.EstimatedCostUSD,
+		Trailing7dTokens:   trailing7dSummary.TotalTokens(),
+	}
+}
+
+// ProjectAGMonth projects monthly spend strictly by current run-rate (never scaled from weekly quota cap).
+// During the first 3 exact elapsed days, uses trailing 7x24h daily average when available.
+func ProjectAGMonth(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, trailing7dCostUSD float64, trailing7dTokens int64) *AGSpendProjection {
+	if period == nil || period.TotalDays <= 0 || math.IsNaN(period.ElapsedDaysExact) || math.IsInf(period.ElapsedDaysExact, 0) ||
+		math.IsNaN(summary.EstimatedCostUSD) || math.IsInf(summary.EstimatedCostUSD, 0) {
+		return nil
+	}
+	total := float64(period.TotalDays)
+	elapsed := math.Min(total, math.Max(0.0, period.ElapsedDaysExact))
+	remDays := math.Max(0.0, total-elapsed)
+
+	safeTokens := func(raw float64) int64 {
+		if math.IsNaN(raw) || math.IsInf(raw, 0) {
+			return 0
+		}
+		clamped := math.Max(0.0, math.Min(float64(math.MaxInt64/2), math.Round(raw)))
+		return int64(clamped)
+	}
+
+	if elapsed >= 3.0 {
+		if summary.EstimatedCostUSD <= 0 {
+			return nil
+		}
+		dailyCost := summary.EstimatedCostUSD / elapsed
+		dailyTok := float64(summary.TotalTokens()) / elapsed
+		projCost := dailyCost * total
+		projTok := dailyTok * total
+		if math.IsNaN(projCost) || math.IsInf(projCost, 0) {
+			return nil
+		}
+		return &AGSpendProjection{
+			CostUSD:          projCost,
+			Tokens:           safeTokens(projTok),
+			RemainingCostUSD: math.Max(0.0, projCost-summary.EstimatedCostUSD),
+			IsRunRate:        true,
+		}
+	}
+
+	if isFinitePos(trailing7dCostUSD) {
+		dailyCost := trailing7dCostUSD / 7.0
+		dailyTok := float64(max(int64(0), trailing7dTokens)) / 7.0
+		projCost := summary.EstimatedCostUSD + dailyCost*remDays
+		projTok := float64(summary.TotalTokens()) + dailyTok*remDays
+		if math.IsNaN(projCost) || math.IsInf(projCost, 0) {
+			return nil
+		}
+		return &AGSpendProjection{
+			CostUSD:          projCost,
+			Tokens:           safeTokens(projTok),
+			RemainingCostUSD: math.Max(0.0, projCost-summary.EstimatedCostUSD),
+			IsRunRate:        true,
+		}
+	}
+
+	if summary.EstimatedCostUSD <= 0 {
+		return nil
+	}
+	denom := math.Max(elapsed, 1.0)
+	scale := total / denom
+	projCost := summary.EstimatedCostUSD * scale
+	projTok := float64(summary.TotalTokens()) * scale
+	if math.IsNaN(projCost) || math.IsInf(projCost, 0) {
+		return nil
+	}
+	return &AGSpendProjection{
+		CostUSD:          projCost,
+		Tokens:           safeTokens(projTok),
+		RemainingCostUSD: math.Max(0.0, projCost-summary.EstimatedCostUSD),
+		IsRunRate:        true,
+	}
+}
+
+// ProjectAGWeek projects weekly spend using calibrated full-week capacity when available
+// (with remaining scaled by official remaining quota share), falling back to exact-elapsed run-rate.
+func ProjectAGWeek(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, calibratedFullCost float64, calibratedFullTokens int64, officialWeeklyUsed *float64, officialQuotaIsStale, officialWeeklyResetElapsed bool) *AGSpendProjection {
+	safeTokens := func(raw float64) int64 {
+		if math.IsNaN(raw) || math.IsInf(raw, 0) {
+			return 0
+		}
+		clamped := math.Max(0.0, math.Min(float64(math.MaxInt64/2), math.Round(raw)))
+		return int64(clamped)
+	}
+
+	if isFinitePos(calibratedFullCost) {
+		fullTok := max(int64(0), calibratedFullTokens)
+		var remaining float64
+		if officialWeeklyUsed != nil && !officialQuotaIsStale && !officialWeeklyResetElapsed {
+			u := *officialWeeklyUsed
+			if !math.IsNaN(u) && !math.IsInf(u, 0) && u >= 0.0 && u <= 1.0 {
+				remaining = math.Max(0.0, (1.0-u)*calibratedFullCost)
+			} else {
+				geminiSpent := math.Max(0.0, summary.GeminiCostUSD)
+				remaining = math.Max(0.0, calibratedFullCost-geminiSpent)
+			}
+		} else {
+			geminiSpent := math.Max(0.0, summary.GeminiCostUSD)
+			remaining = math.Max(0.0, calibratedFullCost-geminiSpent)
+		}
+		return &AGSpendProjection{
+			CostUSD:          calibratedFullCost,
+			Tokens:           fullTok,
+			RemainingCostUSD: remaining,
+			IsRunRate:        false,
+		}
+	}
+
+	if period == nil || period.TotalDays <= 0 || math.IsNaN(period.ElapsedDaysExact) || math.IsInf(period.ElapsedDaysExact, 0) ||
+		!isFinitePos(summary.EstimatedCostUSD) {
+		return nil
+	}
+	total := float64(period.TotalDays)
+	elapsed := math.Min(total, math.Max(0.0, period.ElapsedDaysExact))
+	denom := math.Max(elapsed, 1.0)
+	scale := total / denom
+	projCost := summary.EstimatedCostUSD * scale
+	projTok := float64(summary.TotalTokens()) * scale
+	if math.IsNaN(projCost) || math.IsInf(projCost, 0) {
+		return nil
+	}
+	return &AGSpendProjection{
+		CostUSD:          projCost,
+		Tokens:           safeTokens(projTok),
+		RemainingCostUSD: math.Max(0.0, projCost-summary.EstimatedCostUSD),
+		IsRunRate:        true,
 	}
 }
 
@@ -139,7 +292,87 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 	lastAge := math.Max(0, now.Sub(latest.Timestamp).Seconds())
 	isActive := lastAge <= 60.0
 
-	// Pass 1: Prefer exact DB decode timings (excluding TTFT) with burst filtering.
+	// Pass 1: Prefer gen_metadata exact streamingMs telemetry when >= 3 exact replies or >= 50% of recent replies have StreamingMs > 0.
+	var exactStream []AGTranscriptRecord
+	for _, rec := range recent {
+		if rec.StreamingMs > 0 {
+			rate := float64(rec.OutputTokens) * 1000.0 / float64(rec.StreamingMs)
+			if !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 {
+				exactStream = append(exactStream, rec)
+			}
+		}
+	}
+	if len(exactStream) >= 3 || (len(exactStream) > 0 && len(exactStream)*2 >= len(recent)) {
+		samples := make([]AGSpeedSample, 0, len(exactStream))
+		var tok1h, ms1h, tok5m, ms5m, ttftSum float64
+		var ttftCount int
+		for i, rec := range exactStream {
+			rate := float64(rec.OutputTokens) * 1000.0 / float64(rec.StreamingMs)
+			tok1h += float64(rec.OutputTokens)
+			ms1h += float64(rec.StreamingMs)
+			if !rec.Timestamp.Before(fiveMinAgo) {
+				tok5m += float64(rec.OutputTokens)
+				ms5m += float64(rec.StreamingMs)
+			}
+			if rec.TTFTMs > 0 || (rec.HasTTFT && rec.TTFTMs >= 0) {
+				ttftSum += float64(rec.TTFTMs)
+				ttftCount++
+			}
+			samples = append(samples, AGSpeedSample{
+				ID:               i + 1,
+				Timestamp:        rec.Timestamp,
+				TokensPerSec:     rate,
+				OutputTokens:     rec.OutputTokens,
+				ModelDisplayName: AGModelDisplayName(rec.Model),
+				TTFTMs:           rec.TTFTMs,
+				DurationMs:       rec.StreamingMs,
+				DecodeMs:         rec.StreamingMs,
+				IsExact:          true,
+			})
+		}
+		var avg5m, avg1h, avgTTFT *float64
+		if ms5m > 0 {
+			v := tok5m * 1000.0 / ms5m
+			avg5m = &v
+		}
+		if ms1h > 0 {
+			v := tok1h * 1000.0 / ms1h
+			avg1h = &v
+		}
+		if ttftCount > 0 {
+			v := ttftSum / float64(ttftCount)
+			avgTTFT = &v
+		}
+		var medianTTFT *int64
+		if ttfts := collectAGPositiveTTFTs(samples); len(ttfts) > 0 {
+			v := medianInt64(ttfts)
+			medianTTFT = &v
+		}
+		sparkStart := 0
+		if len(samples) > 18 {
+			sparkStart = len(samples) - 18
+		}
+		spark := make([]float64, 0, len(samples)-sparkStart)
+		for i := sparkStart; i < len(samples); i++ {
+			spark = append(spark, samples[i].TokensPerSec)
+		}
+		return AGSpeedSnapshot{
+			Recent5mTokPerSec:  avg5m,
+			Recent1hTokPerSec:  avg1h,
+			Recent1hReplyCount: len(samples),
+			LatestModelName:    AGModelDisplayName(latest.Model),
+			Sparkline:          spark,
+			Samples:            samples,
+			IsRecentlyActive:   isActive,
+			LastResponseAgeSec: &lastAge,
+			MedianTTFTMs:       medianTTFT,
+			AverageTTFTMs:      avgTTFT,
+			ExactSampleCount:   len(samples),
+			IsExact:            true,
+		}
+	}
+
+	// Pass 2: Prefer exact DB decode timings (excluding TTFT) with burst filtering.
 	var samples []AGSpeedSample
 	for _, rec := range recent {
 		switch {
@@ -178,7 +411,12 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 
 	isExact := len(samples) > 0
 	if !isExact {
-		// Pass 2: Fallback to adjacent transcript turn gaps when DB step timings are unavailable.
+		// Pass 3: Fallback to adjacent transcript turn gaps + per-model MAD outlier quarantine.
+		type rawTurnSample struct {
+			modelKey string
+			sample   AGSpeedSample
+		}
+		var rawSamples []rawTurnSample
 		byConv := map[string][]AGTranscriptRecord{}
 		for _, r := range recent {
 			byConv[r.ConversationID] = append(byConv[r.ConversationID], r)
@@ -199,13 +437,39 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 				}
 				rawSpeed := float64(rec.OutputTokens) / dt
 				clamped := math.Max(5.0, math.Min(220.0, rawSpeed))
-				samples = append(samples, AGSpeedSample{
-					Timestamp:        rec.Timestamp,
-					TokensPerSec:     clamped,
-					OutputTokens:     rec.OutputTokens,
-					ModelDisplayName: AGModelDisplayName(rec.Model),
+				rawSamples = append(rawSamples, rawTurnSample{
+					modelKey: NormalizeAGPricingKey(rec.Model),
+					sample: AGSpeedSample{
+						Timestamp:        rec.Timestamp,
+						TokensPerSec:     clamped,
+						OutputTokens:     rec.OutputTokens,
+						ModelDisplayName: AGModelDisplayName(rec.Model),
+					},
 				})
 			}
+		}
+		byModelRates := map[string][]float64{}
+		for _, rs := range rawSamples {
+			byModelRates[rs.modelKey] = append(byModelRates[rs.modelKey], rs.sample.TokensPerSec)
+		}
+		upperBound := map[string]float64{}
+		for mk, rates := range byModelRates {
+			if len(rates) < 5 {
+				continue
+			}
+			med := medianFloat64(rates)
+			devs := make([]float64, len(rates))
+			for i, v := range rates {
+				devs[i] = math.Abs(v - med)
+			}
+			mad := medianFloat64(devs)
+			upperBound[mk] = math.Max(8.0*med, med+12.0*mad)
+		}
+		for _, rs := range rawSamples {
+			if bound, ok := upperBound[rs.modelKey]; ok && rs.sample.TokensPerSec > bound {
+				continue
+			}
+			samples = append(samples, rs.sample)
 		}
 	}
 
@@ -234,12 +498,27 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 	}
 
 	var medianTTFT *int64
+	var avgTTFT *float64
 	if ttfts := collectAGPositiveTTFTs(samples5m); len(ttfts) > 0 {
 		v := medianInt64(ttfts)
 		medianTTFT = &v
 	} else if ttfts := collectAGPositiveTTFTs(samples); len(ttfts) > 0 {
 		v := medianInt64(ttfts)
 		medianTTFT = &v
+	}
+	if isExact {
+		var ttftSum float64
+		var ttftCnt int
+		for _, s := range samples {
+			if s.TTFTMs > 0 {
+				ttftSum += float64(s.TTFTMs)
+				ttftCnt++
+			}
+		}
+		if ttftCnt > 0 {
+			v := ttftSum / float64(ttftCnt)
+			avgTTFT = &v
+		}
 	}
 
 	sparkStart := 0
@@ -251,6 +530,10 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 		spark = append(spark, samples[i].TokensPerSec)
 	}
 
+	exactCnt := 0
+	if isExact {
+		exactCnt = len(samples)
+	}
 	return AGSpeedSnapshot{
 		Recent5mTokPerSec:  avg5m,
 		Recent1hTokPerSec:  avg1h,
@@ -261,6 +544,8 @@ func EstimateAGOutputSpeed(records []AGTranscriptRecord, now time.Time) AGSpeedS
 		IsRecentlyActive:   isActive,
 		LastResponseAgeSec: &lastAge,
 		MedianTTFTMs:       medianTTFT,
+		AverageTTFTMs:      avgTTFT,
+		ExactSampleCount:   exactCnt,
 		IsExact:            isExact,
 	}
 }
@@ -317,14 +602,16 @@ func makeAGPeriodInfo(start, end, now time.Time, fallbackDays int) AGBillingPeri
 	}
 	elapsedSecs := math.Max(0, now.Sub(start).Seconds())
 	curDay := min(totalDays, max(1, int(math.Floor(elapsedSecs/86400.0))+1))
+	elapsedDaysExact := math.Min(float64(totalDays), math.Max(0.0, elapsedSecs/86400.0))
 	remSecs := math.Max(0, end.Sub(now).Seconds())
 	remDays := max(0, int(math.Ceil(remSecs/86400.0)))
 	return AGBillingPeriodInfo{
-		Start:         start,
-		End:           end,
-		CurrentDay:    curDay,
-		TotalDays:     totalDays,
-		RemainingDays: remDays,
+		Start:            start,
+		End:              end,
+		CurrentDay:       curDay,
+		TotalDays:        totalDays,
+		RemainingDays:    remDays,
+		ElapsedDaysExact: elapsedDaysExact,
 	}
 }
 
@@ -332,8 +619,9 @@ func makeAGPeriodInfo(start, end, now time.Time, fallbackDays int) AGBillingPeri
 // weekly window up to cutoffAt (or now), used for calibrating full-week Gemini quota estimates.
 func SummarizeAGGeminiWeekUntil(records []AGTranscriptRecord, now time.Time, officialWeeklyReset, cutoffAt *time.Time) AGUsageWindowSummary {
 	var weekStart time.Time
-	if officialWeeklyReset != nil && officialWeeklyReset.After(now) {
-		weekStart = officialWeeklyReset.Add(-7 * 24 * time.Hour)
+	if officialWeeklyReset != nil {
+		nextReset := advanceAGWeeklyReset(*officialWeeklyReset, now)
+		weekStart = nextReset.Add(-7 * 24 * time.Hour)
 	} else {
 		weekStart = now.Add(-7 * 24 * time.Hour)
 	}
@@ -354,7 +642,7 @@ func SummarizeAGGeminiWeekUntil(records []AGTranscriptRecord, now time.Time, off
 }
 
 func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
-	var uncached, cacheRead, output, geminiUncached int64
+	var uncached, cacheRead, output, thinking, geminiUncached int64
 	var costUSD, savingsUSD, geminiCostUSD float64
 	unpricedMap := map[string]bool{}
 
@@ -362,6 +650,9 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 		uncached += r.InputTokens
 		cacheRead += r.CacheReadTokens
 		output += r.OutputTokens
+		if r.ThinkingTokens > 0 {
+			thinking += r.ThinkingTokens
+		}
 		isGemini := IsGeminiQuotaFamily(r.Model)
 		if isGemini {
 			geminiUncached += r.InputTokens
@@ -388,6 +679,7 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 		UncachedInputTokens:       uncached,
 		CacheReadTokens:           cacheRead,
 		OutputTokens:              output,
+		ThinkingTokens:            thinking,
 		RequestCount:              len(records),
 		EstimatedCostUSD:          costUSD,
 		CacheSavingsUSD:           savingsUSD,
@@ -402,6 +694,7 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 		uncached   int64
 		cacheRead  int64
 		output     int64
+		thinking   int64
 		count      int
 		pricedAny  bool
 		costUSD    float64
@@ -417,6 +710,9 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 		a.uncached += r.InputTokens
 		a.cacheRead += r.CacheReadTokens
 		a.output += r.OutputTokens
+		if r.ThinkingTokens > 0 {
+			a.thinking += r.ThinkingTokens
+		}
 		a.count++
 		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
 			a.pricedAny = true
@@ -440,6 +736,7 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 			UncachedInputTokens: a.uncached,
 			CacheReadTokens:     a.cacheRead,
 			OutputTokens:        a.output,
+			ThinkingTokens:      a.thinking,
 			RequestCount:        a.count,
 			EstimatedCostUSD:    costPtr,
 			CacheSavingsUSD:     savingsPtr,

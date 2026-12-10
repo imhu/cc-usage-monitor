@@ -73,10 +73,6 @@ type Preferences struct {
 	AGPillShowTodayCost     bool        `json:"agPillShowTodayCost"`
 	AGPillShowContext       bool        `json:"agPillShowContext"`
 	AGPillShowRunningAgents bool        `json:"agPillShowRunningAgents"`
-	AGPillShowSafetyAudit   bool        `json:"agPillShowSafetyAudit"`
-	AGSafetyAuditDisplay    DisplayMode `json:"agSafetyAuditDisplay"`
-	AGCollapsedSafetyAudit  bool        `json:"agCollapsedSafetyAudit"`
-	AGSafetyAuditTab        string      `json:"agSafetyAuditTab"`
 	AGCostSpan              CostSpan    `json:"agCostSpan"`
 	AGCollapsedLimits    bool        `json:"agCollapsedLimits"`
 	AGCollapsedSpeed     bool        `json:"agCollapsedSpeed"`
@@ -146,8 +142,6 @@ func DefaultPreferences() Preferences {
 		AGProcessesDisplay:      DisplayCompact,
 		AGPillShowFiveHour:      true,
 		AGPillShowRunningAgents: false,
-		AGSafetyAuditDisplay:    DisplayDetailed,
-		AGSafetyAuditTab:        "today",
 		AGCostSpan:              SpanWeek,
 		AGAlertEnabled:       true,
 		AGBillingReminders:   true,
@@ -212,12 +206,6 @@ func LoadPreferences(path string) Preferences {
 	}
 	if p.AGProcessesDisplay == "" {
 		p.AGProcessesDisplay = DisplayCompact
-	}
-	if p.AGSafetyAuditDisplay == "" {
-		p.AGSafetyAuditDisplay = DisplayDetailed
-	}
-	if p.AGSafetyAuditTab != "5h" && p.AGSafetyAuditTab != "today" && p.AGSafetyAuditTab != "week" {
-		p.AGSafetyAuditTab = "today"
 	}
 	if p.AGCostSpan == "" {
 		p.AGCostSpan = SpanWeek

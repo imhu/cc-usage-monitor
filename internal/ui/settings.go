@@ -858,15 +858,6 @@ func (m *SettingsModel) renderAGMenuBarSettings(c *ui.Context, st service.ViewSt
 	if usedPct, _, _, ok := core.ResolveAGContextWindow(off, local); ok {
 		vCtx = fmt.Sprintf("%d%%", int(math.Round(usedPct)))
 	}
-	vAudit := "1.0×"
-	cAudit := ColorAGSafeGreen
-	if todayAudit := st.AG.SafetyAudit.Today; todayAudit.HasCloudOverhead() {
-		vAudit = formatAGAuditMultiplier(todayAudit, local.Today.GeminiCostUSD, money)
-		if todayAudit.RateLimit429Count > 0 {
-			vAudit = "429!"
-		}
-		cAudit = agAuditSeverityColor(todayAudit, local.Today.GeminiCostUSD)
-	}
 
 	settingsRow(c, tr(zh, "运行中 Agent 指示", "Running agent indicator"),
 		tr(zh, "有顶层 Agent 正在运行时，在星标右侧显示呼吸蓝点与数量，空闲时自动隐藏。",
@@ -910,7 +901,6 @@ func (m *SettingsModel) renderAGMenuBarSettings(c *ui.Context, st service.ViewSt
 			{"ag-mca", tr(zh, "缓存", "CACHE"), vCache, ColorAGAccent, st.Prefs.AGPillShowCache, func(p *core.Preferences, v bool) { p.AGPillShowCache = v }},
 			{"ag-mtd", tr(zh, "今日", "TODAY"), vToday, ColorText, st.Prefs.AGPillShowTodayCost, func(p *core.Preferences, v bool) { p.AGPillShowTodayCost = v }},
 			{"ag-mctx", tr(zh, "上下文", "CTX"), vCtx, ColorWarning, st.Prefs.AGPillShowContext, func(p *core.Preferences, v bool) { p.AGPillShowContext = v }},
-			{"ag-maudit", tr(zh, "审查", "AUDIT"), vAudit, cAudit, st.Prefs.AGPillShowSafetyAudit, func(p *core.Preferences, v bool) { p.AGPillShowSafetyAudit = v }},
 		}
 		ui.Row(c).Padding(4).Gap(4).Radius(9).Background(ColorPillBg).Children(func() {
 			for _, it := range items {
@@ -1065,15 +1055,6 @@ func (m *SettingsModel) renderPanelTab(c *ui.Context, st service.ViewState, zh b
 		tr(zh, "控制 Antigravity 面板顶部活跃进程行的展示方式", "Controls the active processes row in Antigravity view."), func() {
 			SegmentedTabs(c, "seg-ag-proc", modeLabels, modeIdx(st.Prefs.AGProcessesDisplay), false, func(i int) {
 				m.Store.UpdatePrefs(func(p *core.Preferences) { p.AGProcessesDisplay = idxMode(i) })
-			})
-		})
-
-	Hairline(c)
-
-	settingsRow(c, tr(zh, "Antigravity 后台审查损耗", "Antigravity safety audit"),
-		tr(zh, "只读监控 Gemini 4 后台安全审查额外消耗与 429 降级", "Read-only monitor for background Gemini 4 safety audit burn & 429 fallbacks."), func() {
-			SegmentedTabs(c, "seg-ag-audit", modeLabels, modeIdx(st.Prefs.AGSafetyAuditDisplay), false, func(i int) {
-				m.Store.UpdatePrefs(func(p *core.Preferences) { p.AGSafetyAuditDisplay = idxMode(i) })
 			})
 		})
 
@@ -1665,6 +1646,12 @@ func (m *SettingsModel) renderAGPluginSection(c *ui.Context, st service.ViewStat
 		}
 		if statusLine != "" {
 			ui.Text(c, statusLine).FontSize(11).TextColor(statusCol)
+		}
+		if pl.ConfiguredNodeBroken && pl.ConfiguredNodePath != "" {
+			ui.Text(c, tr(zh,
+				"检测到已绑定的 Node 路径已失效（"+pl.ConfiguredNodePath+"），点击「更新插件」将自动重新绑定有效 Node 20+ 路径。",
+				"Configured Node path is missing ("+pl.ConfiguredNodePath+"). Click Check / Update to re-bind Node 20+.")).
+				FontSize(11).TextColor(ColorWarning)
 		}
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {

@@ -470,18 +470,5 @@ func buildAGPillColumns(st service.ViewState, money core.MoneyFormat, zh bool) [
 			cols = append(cols, pillCol{lbl, "--", ColorSecondary})
 		}
 	}
-	if st.Prefs.AGPillShowSafetyAudit {
-		lbl := tr(zh, "审查", "AUDIT")
-		todayAudit := st.AG.SafetyAudit.Today
-		if !todayAudit.HasCloudOverhead() {
-			cols = append(cols, pillCol{lbl, "1.0×", ColorAGSafeGreen})
-		} else {
-			val := formatAGAuditMultiplier(todayAudit, local.Today.GeminiCostUSD, money)
-			if todayAudit.RateLimit429Count > 0 {
-				val = "429!"
-			}
-			cols = append(cols, pillCol{lbl, val, agAuditSeverityColor(todayAudit, local.Today.GeminiCostUSD)})
-		}
-	}
 	return cols
 }

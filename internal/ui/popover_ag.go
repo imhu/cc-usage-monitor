@@ -88,10 +88,6 @@ func (m *PopoverModel) renderAGBody(c *ui.Context, st service.ViewState, now tim
 		sep()
 		m.renderAGLimitsSection(c, st, now, zh)
 	}
-	if shouldShowAGSafetyAudit(st) {
-		sep()
-		m.renderAGSafetyAuditSection(c, st, now, zh)
-	}
 	if showSpeed {
 		sep()
 		m.renderAGSpeedSection(c, st, now, zh)
@@ -650,8 +646,21 @@ func (m *PopoverModel) renderAGSpeedSection(c *ui.Context, st service.ViewState,
 					if speed.Recent5mTokPerSec != nil {
 						winLbl = tr(zh, "近 5 分钟", "Last 5 min")
 					}
-					if speed.MedianTTFTMs != nil && *speed.MedianTTFTMs > 0 {
-						winLbl += fmt.Sprintf(" · %s %.1fs", tr(zh, "首字", "TTFT"), float64(*speed.MedianTTFTMs)/1000.0)
+					var ttftMs *float64
+					if speed.IsExact {
+						if speed.AverageTTFTMs != nil && *speed.AverageTTFTMs >= 0 {
+							ttftMs = speed.AverageTTFTMs
+						} else if speed.MedianTTFTMs != nil && *speed.MedianTTFTMs > 0 {
+							v := float64(*speed.MedianTTFTMs)
+							ttftMs = &v
+						}
+					}
+					if ttftMs != nil {
+						if *ttftMs >= 1000 {
+							winLbl += fmt.Sprintf(" · TTFT %.1fs", *ttftMs/1000.0)
+						} else {
+							winLbl += fmt.Sprintf(" · TTFT %dms", int(math.Round(*ttftMs)))
+						}
 					}
 					if speed.LatestModelName != "" {
 						winLbl += " · " + speed.LatestModelName
@@ -814,52 +823,32 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 			})
 		})
 
-		// 3-tier Spend Projection:
-		// 1) Calibrated Gemini weekly capacity (Theil-Sen median slope + Empirical Bayes prior),
-		// 2) Legacy saved full-week basis fallback,
-		// 3) Current-period daily run-rate fallback.
-		var projCost *float64
-		var projTokens int64
-		projIsRunRate := false
+		// Spend Projection:
+		// - SpanMonth: exact-elapsed run-rate (or trailing 7d average during days 1..3), never weekly quota cap.
+		// - SpanWeek: calibrated full-week Gemini capacity (remaining = (1 - u) * fullWeek) or run-rate fallback.
+		var proj *core.AGSpendProjection
 		projIsCalibrated := false
-		if span != core.SpanDay {
-			monthDays := 30.0
-			if local.MonthPeriod != nil && local.MonthPeriod.TotalDays > 0 {
-				monthDays = float64(local.MonthPeriod.TotalDays)
-			}
-			weeksInMonth := monthDays / 7.0
+		if span == core.SpanMonth {
+			proj = core.ProjectAGMonth(summary, period, local.Trailing7dCostUSD, local.Trailing7dTokens)
+		} else if span == core.SpanWeek {
+			var calCost float64
+			var calTok int64
 			if cal := st.AG.WeeklyQuotaEstimate; cal != nil && cal.FullCostUSD > 0 {
+				calCost = cal.FullCostUSD
+				calTok = cal.FullTokens
 				projIsCalibrated = !cal.UsedPriorOnly
-				fullWeekCost := cal.FullCostUSD
-				fullWeekTok := float64(cal.FullTokens)
-				if span == core.SpanMonth {
-					v := fullWeekCost * weeksInMonth
-					projCost = &v
-					projTokens = int64(fullWeekTok * weeksInMonth)
-				} else {
-					v := fullWeekCost
-					projCost = &v
-					projTokens = cal.FullTokens
-				}
 			} else if st.AG.SavedFullWeekCostUSD > 0 {
-				fullWeekCost := st.AG.SavedFullWeekCostUSD
-				fullWeekTok := float64(st.AG.SavedFullWeekTokens)
-				if span == core.SpanMonth {
-					v := fullWeekCost * weeksInMonth
-					projCost = &v
-					projTokens = int64(fullWeekTok * weeksInMonth)
-				} else {
-					v := fullWeekCost
-					projCost = &v
-					projTokens = int64(fullWeekTok)
-				}
-			} else if period != nil && period.CurrentDay >= 1 && summary.EstimatedCostUSD > 0 {
-				scale := float64(period.TotalDays) / float64(period.CurrentDay)
-				v := summary.EstimatedCostUSD * scale
-				projCost = &v
-				projTokens = int64(float64(summary.TotalTokens()) * scale)
-				projIsRunRate = true
+				calCost = st.AG.SavedFullWeekCostUSD
+				calTok = st.AG.SavedFullWeekTokens
 			}
+			var wkUsed *float64
+			wkElapsed := false
+			if off.PrimaryWeekly != nil {
+				u := off.PrimaryWeekly.UsedFraction
+				wkUsed = &u
+				wkElapsed = off.PrimaryWeekly.IsResetElapsed
+			}
+			proj = core.ProjectAGWeek(summary, period, calCost, calTok, wkUsed, off.IsStale, wkElapsed)
 		}
 
 		// Big amount + projected + 14-day bars
@@ -885,26 +874,34 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 						ui.Text(c, money.Format(summary.EstimatedCostUSD)).FontSize(26).FontWeight(600).LetterSpacing(-0.4).TextColor(ColorText).FontFeatures("tnum").SingleLine()
 					})
 
-					if projCost != nil {
+					if proj != nil {
 						projTip := tr(zh,
-							fmt.Sprintf("满额预计用量：%s · ~%s tokens\n沿用历史周期满额基准估算用满 100%% 时的大致总量，仅供体感参考。",
-								money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
-							fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nUsing historical weekly full-quota prior.",
-								money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
-						if projIsCalibrated {
+							fmt.Sprintf("按当前节奏预计：%s · ~%s tokens\n按本周期日均消耗推算。",
+								money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)),
+							fmt.Sprintf("Projected at current pace: %s · ~%s tokens\nExtrapolated from current daily pace.",
+								money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)))
+						if !proj.IsRunRate {
+							if projIsCalibrated {
+								projTip = tr(zh,
+									fmt.Sprintf("满额预计用量：%s · ~%s tokens\n结合多点斜率与历史周期先验推算用满 100%% 周额度时的大致总量，仅供体感参考。",
+										money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)),
+									fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nCalibrated from active-cycle slope and prior-cycle history assuming 100%% weekly quota usage.",
+										money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)))
+							} else {
+								projTip = tr(zh,
+									fmt.Sprintf("满额预计用量：%s · ~%s tokens\n沿用历史周期满额基准估算用满 100%% 时的大致总量，仅供体感参考。",
+										money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)),
+									fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nUsing historical weekly full-quota prior.",
+										money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)))
+							}
+						} else if span == core.SpanWeek {
 							projTip = tr(zh,
-								fmt.Sprintf("满额预计用量：%s · ~%s tokens\n基于 Gemini 额度族 Δ花费/Δ用量%% 斜率与跨周经验贝叶斯平滑校准。",
-									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
-								fmt.Sprintf("Projected full-limit usage: %s · ~%s tokens\nCalibrated via Theil-Sen slope & Empirical Bayes across weekly resets.",
-									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
-						} else if projIsRunRate {
-							projTip = tr(zh,
-								fmt.Sprintf("按当前节奏预计：%s · ~%s tokens\n本周样本尚不足，暂按本周期日均消耗推算；达到校准门槛后自动切换为官方配额满额推算。",
-									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)),
-								fmt.Sprintf("Projected at current pace: %s · ~%s tokens\nExtrapolated from current daily pace until weekly quota calibration threshold is reached.",
-									money.Whole(*projCost), core.FormatMagnitude(projTokens, zh)))
+								fmt.Sprintf("按当前节奏预计：%s · ~%s tokens\n本周有效配额样本尚不足，暂按本周期日均消耗推算；累计到 ≥ 2%% 用量与 5 次请求后自动切换为官方配额校准模型。",
+									money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)),
+								fmt.Sprintf("Projected at current pace: %s · ~%s tokens\nNot enough weekly quota samples yet; extrapolated from current daily pace until ≥ 2%% usage and 5 requests.",
+									money.Whole(proj.CostUSD), core.FormatMagnitude(proj.Tokens, zh)))
 						}
-						ui.Text(c, tr(zh, "预计 "+money.Whole(*projCost), "→ "+money.Whole(*projCost))).
+						ui.Text(c, tr(zh, "预计 "+money.Whole(proj.CostUSD), "→ "+money.Whole(proj.CostUSD))).
 							FontSize(12).FontWeight(500).TextColor(ColorTertiary).FontFeatures("tnum").SingleLine().Tooltip(projTip)
 					}
 				})
@@ -922,9 +919,8 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 					dayLbl := tr(zh, fmt.Sprintf("第 %d / %d 天", period.CurrentDay, period.TotalDays),
 						fmt.Sprintf("Day %d of %d", period.CurrentDay, period.TotalDays))
 					extra := ""
-					if projCost != nil {
-						left := max(0.0, *projCost-summary.EstimatedCostUSD)
-						extra = " · " + tr(zh, "预计还剩 "+money.Whole(left), money.Whole(left)+" left")
+					if proj != nil {
+						extra = " · " + tr(zh, "预计还剩 "+money.Whole(proj.RemainingCostUSD), money.Whole(proj.RemainingCostUSD)+" left")
 					} else if summary.CacheSavingsUSD > 0 {
 						extra = " · " + tr(zh, "省 "+money.Format(summary.CacheSavingsUSD), "Saved "+money.Format(summary.CacheSavingsUSD))
 					}
@@ -948,11 +944,18 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 		}
 
 		// Summary stats row: 总 Tokens | 请求 | 今日
+		totTip := fmt.Sprintf("%s tokens", core.FormatGrouped(summary.TotalTokens()))
+		if summary.ThinkingTokens > 0 && summary.OutputTokens > 0 {
+			thinkPct := core.FormatPercent(float64(summary.ThinkingTokens)/float64(summary.OutputTokens), 1)
+			totTip += "\n" + tr(zh,
+				fmt.Sprintf("思考 Token: %s（占输出 %s）", core.FormatGrouped(summary.ThinkingTokens), thinkPct),
+				fmt.Sprintf("Thinking: %s (%s of output)", core.FormatGrouped(summary.ThinkingTokens), thinkPct))
+		}
 		ui.Row(c).FillWidth().AlignItems(ui.Baseline).Children(func() {
 			ui.Row(c).Gap(5).AlignItems(ui.Baseline).Children(func() {
 				ui.Text(c, tr(zh, "总 Tokens", "Tokens")).FontSize(10.5).TextColor(ColorTertiary).SingleLine()
 				ui.Text(c, core.FormatMagnitude(summary.TotalTokens(), zh)).FontSize(12.5).FontWeight(500).TextColor(ColorText).FontFeatures("tnum").SingleLine()
-			}).Tooltip(fmt.Sprintf("%s tokens", core.FormatGrouped(summary.TotalTokens())))
+			}).Tooltip(totTip)
 			ui.Spacer(c)
 			ui.Row(c).Gap(5).AlignItems(ui.Baseline).Children(func() {
 				ui.Text(c, tr(zh, "请求", "Requests")).FontSize(10.5).TextColor(ColorTertiary).SingleLine()
@@ -978,10 +981,17 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 		})
 
 		// 3-column token breakdown with colored dots (matching Antigravity transcript schema)
+		var outExtraTip string
+		if summary.ThinkingTokens > 0 && summary.OutputTokens > 0 {
+			thinkPct := core.FormatPercent(float64(summary.ThinkingTokens)/float64(summary.OutputTokens), 1)
+			outExtraTip = tr(zh,
+				fmt.Sprintf("其中思考 Token: %s（%s）", core.FormatGrouped(summary.ThinkingTokens), thinkPct),
+				fmt.Sprintf("Incl. thinking: %s (%s)", core.FormatGrouped(summary.ThinkingTokens), thinkPct))
+		}
 		ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
-			renderAGTokenCol(c, "ag-tk-in", tr(zh, "新增输入", "Input"), ColorInputTok, summary.UncachedInputTokens, zh)
-			renderAGTokenCol(c, "ag-tk-out", tr(zh, "输出", "Output"), ColorOutputTok, summary.OutputTokens, zh)
-			renderAGTokenCol(c, "ag-tk-cr", tr(zh, "缓存命中", "Cache read"), ColorAGAccent, summary.CacheReadTokens, zh)
+			renderAGTokenCol(c, "ag-tk-in", tr(zh, "新增输入", "Input"), ColorInputTok, summary.UncachedInputTokens, "", zh)
+			renderAGTokenCol(c, "ag-tk-out", tr(zh, "输出", "Output"), ColorOutputTok, summary.OutputTokens, outExtraTip, zh)
+			renderAGTokenCol(c, "ag-tk-cr", tr(zh, "缓存命中", "Cache read"), ColorAGAccent, summary.CacheReadTokens, "", zh)
 		})
 
 		// Cache hit rate bar
@@ -1010,9 +1020,13 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 	})
 }
 
-func renderAGTokenCol(c *ui.Context, key, label string, dotColor ui.Color, tokens int64, zh bool) {
+func renderAGTokenCol(c *ui.Context, key, label string, dotColor ui.Color, tokens int64, extraTip string, zh bool) {
 	col := ui.Column(c.Key(key)).Grow(1).Gap(4)
-	col.Tooltip(fmt.Sprintf("%s: %s tokens", label, core.FormatGrouped(tokens)))
+	tip := fmt.Sprintf("%s: %s tokens", label, core.FormatGrouped(tokens))
+	if extraTip != "" {
+		tip += "\n" + extraTip
+	}
+	col.Tooltip(tip)
 	col.Children(func() {
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(5, 5).Radius(2.5).Background(dotColor)
@@ -1052,6 +1066,12 @@ func (m *PopoverModel) renderAGModelList(c *ui.Context, models []core.AGModelUsa
 					fmt.Sprintf("%s: %s · %s: %d",
 						tr(zh, "命中率", "Cache"), core.FormatPercent(mod.CacheHitRate(), 1),
 						tr(zh, "请求", "Reqs"), mod.RequestCount),
+				}
+				if mod.ThinkingTokens > 0 && mod.OutputTokens > 0 {
+					thinkPct := core.FormatPercent(float64(mod.ThinkingTokens)/float64(mod.OutputTokens), 1)
+					tipLines = append(tipLines, tr(zh,
+						fmt.Sprintf("思考 Token: %s（占输出 %s）", core.FormatMagnitude(mod.ThinkingTokens, zh), thinkPct),
+						fmt.Sprintf("Thinking: %s (%s of output)", core.FormatMagnitude(mod.ThinkingTokens, zh), thinkPct)))
 				}
 				if mod.CacheSavingsUSD != nil && *mod.CacheSavingsUSD > 0 {
 					tipLines = append(tipLines, tr(zh, "缓存节省: ", "Cache saved: ")+money.Format(*mod.CacheSavingsUSD))

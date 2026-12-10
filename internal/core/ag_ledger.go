@@ -16,22 +16,54 @@ import (
 // AGCompactLedgerEntry is a privacy-safe numeric-only entry persisted inside usage-monitor-ledger-v1.json.
 // Never stores prompts, replies, file paths, or credentials.
 type AGCompactLedgerEntry struct {
-	T float64 `json:"t"` // Epoch seconds (millisecond precision)
-	M string  `json:"m"` // Model identifier
-	I int64   `json:"i"` // Uncached input tokens
-	C int64   `json:"c"` // Cache read tokens
-	O int64   `json:"o"` // Output tokens
+	T float64 `json:"t"`           // Epoch seconds (millisecond precision)
+	M string  `json:"m"`           // Model identifier
+	I int64   `json:"i"`           // Uncached input tokens
+	C int64   `json:"c"`           // Cache read tokens
+	O int64   `json:"o"`           // Output tokens
+	K *int64  `json:"k,omitempty"` // Optional thinking tokens
+	F *int64  `json:"f,omitempty"` // Optional TTFT milliseconds
+	S *int64  `json:"s,omitempty"` // Optional streaming duration milliseconds
 }
 
 func newAGCompactEntry(rec AGTranscriptRecord) AGCompactLedgerEntry {
 	ms := math.Round(float64(rec.Timestamp.UnixNano()) / 1e6)
-	return AGCompactLedgerEntry{
+	e := AGCompactLedgerEntry{
 		T: ms / 1000.0,
 		M: rec.Model,
-		I: rec.InputTokens,
-		C: rec.CacheReadTokens,
-		O: rec.OutputTokens,
+		I: max(int64(0), rec.InputTokens),
+		C: max(int64(0), rec.CacheReadTokens),
+		O: max(int64(0), rec.OutputTokens),
 	}
+	if rec.ThinkingTokens > 0 && rec.ThinkingTokens <= e.O {
+		v := rec.ThinkingTokens
+		e.K = &v
+	}
+	if (rec.HasTTFT || rec.TTFTMs > 0) && rec.TTFTMs >= 0 && rec.TTFTMs <= AGMaxTelemetryDurationMs {
+		v := rec.TTFTMs
+		e.F = &v
+	}
+	if rec.StreamingMs > 0 && rec.StreamingMs <= AGMaxTelemetryDurationMs {
+		v := rec.StreamingMs
+		e.S = &v
+	}
+	return e
+}
+
+func sanitizeAGCompactEntry(e AGCompactLedgerEntry) AGCompactLedgerEntry {
+	e.I = max(int64(0), e.I)
+	e.C = max(int64(0), e.C)
+	e.O = max(int64(0), e.O)
+	if e.K != nil && (*e.K <= 0 || *e.K > e.O) {
+		e.K = nil
+	}
+	if e.F != nil && (*e.F < 0 || *e.F > AGMaxTelemetryDurationMs) {
+		e.F = nil
+	}
+	if e.S != nil && (*e.S <= 0 || *e.S > AGMaxTelemetryDurationMs) {
+		e.S = nil
+	}
+	return e
 }
 
 func (e AGCompactLedgerEntry) toRecord(convID string) AGTranscriptRecord {
@@ -41,7 +73,8 @@ func (e AGCompactLedgerEntry) toRecord(convID string) AGTranscriptRecord {
 		sec++
 		ns -= 1e9
 	}
-	return AGTranscriptRecord{
+	e = sanitizeAGCompactEntry(e)
+	rec := AGTranscriptRecord{
 		Timestamp:       time.Unix(int64(sec), ns).UTC(),
 		Model:           e.M,
 		InputTokens:     e.I,
@@ -49,6 +82,104 @@ func (e AGCompactLedgerEntry) toRecord(convID string) AGTranscriptRecord {
 		OutputTokens:    e.O,
 		ConversationID:  convID,
 	}
+	if e.K != nil {
+		rec.ThinkingTokens = *e.K
+	}
+	if e.F != nil {
+		rec.HasTTFT = true
+		rec.TTFTMs = *e.F
+	}
+	if e.S != nil {
+		rec.StreamingMs = *e.S
+	}
+	return rec
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func sameAGLedgerIdentity(a, b AGCompactLedgerEntry) bool {
+	return math.Round(a.T*1000.0) == math.Round(b.T*1000.0) &&
+		a.I == b.I &&
+		a.C == b.C &&
+		a.O == b.O
+}
+
+func sameAGLedgerContent(a, b AGCompactLedgerEntry) bool {
+	return sameAGLedgerIdentity(a, b) &&
+		a.M == b.M &&
+		int64PtrEqual(a.K, b.K) &&
+		int64PtrEqual(a.F, b.F) &&
+		int64PtrEqual(a.S, b.S)
+}
+
+func mergeAGLedgerEntryMonotonic(existing, incoming AGCompactLedgerEntry) AGCompactLedgerEntry {
+	oldLevel := AGModelPriorityLevel(existing.M)
+	newLevel := AGModelPriorityLevel(incoming.M)
+	mergedModel := existing.M
+	if newLevel >= oldLevel {
+		mergedModel = incoming.M
+	}
+	pick := func(inc, ex *int64) *int64 {
+		var v int64
+		if inc != nil {
+			v = *inc
+		} else if ex != nil {
+			v = *ex
+		} else {
+			return nil
+		}
+		return &v
+	}
+	return sanitizeAGCompactEntry(AGCompactLedgerEntry{
+		T: incoming.T,
+		M: mergedModel,
+		I: incoming.I,
+		C: incoming.C,
+		O: incoming.O,
+		K: pick(incoming.K, existing.K),
+		F: pick(incoming.F, existing.F),
+		S: pick(incoming.S, existing.S),
+	})
+}
+
+func mergeAGLedgerEntries(existing, incoming []AGCompactLedgerEntry) []AGCompactLedgerEntry {
+	if len(existing) == 0 {
+		out := make([]AGCompactLedgerEntry, len(incoming))
+		copy(out, incoming)
+		return out
+	}
+	if len(incoming) < len(existing) {
+		isIdentityPrefix := true
+		for i := range incoming {
+			if !sameAGLedgerIdentity(existing[i], incoming[i]) {
+				isIdentityPrefix = false
+				break
+			}
+		}
+		if isIdentityPrefix {
+			merged := make([]AGCompactLedgerEntry, len(existing))
+			copy(merged, existing)
+			for i := range incoming {
+				merged[i] = mergeAGLedgerEntryMonotonic(existing[i], incoming[i])
+			}
+			return merged
+		}
+	}
+
+	merged := make([]AGCompactLedgerEntry, len(incoming))
+	copy(merged, incoming)
+	prefixLen := min(len(existing), len(incoming))
+	for i := 0; i < prefixLen; i++ {
+		if sameAGLedgerIdentity(existing[i], incoming[i]) {
+			merged[i] = mergeAGLedgerEntryMonotonic(existing[i], incoming[i])
+		}
+	}
+	return merged
 }
 
 type agLedgerFile struct {
@@ -86,7 +217,7 @@ func compactEntriesEqual(a, b []AGCompactLedgerEntry) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if !sameAGLedgerContent(a[i], b[i]) {
 			return false
 		}
 	}
@@ -110,8 +241,10 @@ func (l *AGUsageLedger) MergeAndPersist(liveByConv map[string][]AGTranscriptReco
 		for i, r := range liveRecs {
 			compact[i] = newAGCompactEntry(r)
 		}
-		if prev, exists := l.conversations[convID]; !exists || !compactEntriesEqual(prev, compact) {
-			l.conversations[convID] = compact
+		prev := l.conversations[convID]
+		merged := mergeAGLedgerEntries(prev, compact)
+		if !compactEntriesEqual(prev, merged) {
+			l.conversations[convID] = merged
 			l.hasUnflushedChanges = true
 			mutated = true
 		}
@@ -188,6 +321,12 @@ func (l *AGUsageLedger) loadIfNeededLocked(now time.Time) bool {
 	if err := json.Unmarshal(data, &decoded); err == nil && decoded.Version > 0 {
 		if decoded.Version == 1 {
 			if decoded.Conversations != nil {
+				for convID, entries := range decoded.Conversations {
+					for i := range entries {
+						entries[i] = sanitizeAGCompactEntry(entries[i])
+					}
+					decoded.Conversations[convID] = entries
+				}
 				l.conversations = decoded.Conversations
 			}
 			l.loaded = true

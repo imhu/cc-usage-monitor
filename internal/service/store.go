@@ -198,8 +198,6 @@ type Store struct {
 	agIndexDir                string
 	agLedger                  *core.AGUsageLedger
 	agQuotaEstimator          *core.AGQuotaEstimator
-	agSafetyAudit             *core.AGSafetyAuditMonitor
-	agSafetyAuditDir          string
 	agRunningDetector         *core.AGRunningAgentDetector
 	agSyncer                  *AGSilentSyncer
 	agLocal                   core.AGLocalUsageReport
@@ -209,15 +207,18 @@ type Store struct {
 	agCLIPath                 string
 	agProcs                   []platform.ClaudeTask
 	agRunningAgents           core.AGRunningAgentSummary
-	agSafetyReport            core.AGSafetyAuditReport
 	agWeeklyEstimate          *core.AGQuotaCapacityEstimate
 	agRefreshing              bool
 	agSyncing                 bool
 	agAuthRequired            bool
 	agFeedback                string
-	agLastAutoSync            time.Time
-	agLastSeenTokens          int64
-	agLastAlertKey            string
+	agLastAutoSync              time.Time
+	agLastSyncedTokens          *int64
+	agElapsedResetEpoch         float64
+	agElapsedResetAttempts      int
+	agElapsedResetFastSuspended bool
+	agLastPlanTierByEmail       map[string]string
+	agLastAlertKey              string
 	agWatchCancel             context.CancelFunc
 	agActiveEmail             string
 	agLocalFiltered           bool
@@ -243,16 +244,19 @@ type Store struct {
 	onRelaunch        func()
 
 	// Antigravity 2.0 sidebar plugin state
-	agPluginStatus       AGPluginStatusKind
-	agPluginInstalled    bool
-	agPluginInstalledVer string
-	agPluginLatestVer    string
-	agPluginNodeOK       bool
-	agPluginNodeVer      string
-	agPluginNodeMajor    int
-	agPluginMessage      string
-	agPluginAPIURL       string
-	agPluginDirOverride  string
+	agPluginStatus           AGPluginStatusKind
+	agPluginInstalled        bool
+	agPluginInstalledVer     string
+	agPluginLatestVer        string
+	agPluginNodeOK           bool
+	agPluginNodeVer          string
+	agPluginNodeMajor        int
+	agPluginNodePath         string
+	agPluginConfiguredNode   string
+	agPluginConfiguredBroken bool
+	agPluginMessage          string
+	agPluginAPIURL           string
+	agPluginDirOverride      string
 }
 
 func NewStore(onChange func()) *Store {
@@ -461,16 +465,12 @@ func (s *Store) Stop() {
 		s.agRetryTimer = nil
 	}
 	agIdx := s.agIndex
-	agAudit := s.agSafetyAudit
 	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
 	if agIdx != nil {
 		agIdx.FlushLedger()
-	}
-	if agAudit != nil {
-		agAudit.Flush(time.Now())
 	}
 	s.mu.Lock()
 	if s.index != nil && s.index.Dirty {
@@ -807,6 +807,7 @@ func (s *Store) OnPanelOpened() {
 				go s.CheckExit(false)
 			}
 			s.RefreshAntigravity(false)
+			go s.SyncAntigravityOnPanelOpen()
 			return
 		}
 
@@ -1937,9 +1938,12 @@ func (s *Store) UpdatePrefs(fn func(*core.Preferences)) {
 	agWatchChanged = agBrainChanged || agCLIConfigChanged
 	agRefreshNeeded = agWatchChanged || s.prefs.AGAgyCLIPath != oldAGCLIPath || s.prefs.AGBillingAnchorDay != oldAGBilling || s.prefs.AGSpendAllAccounts != oldAGSpendAll || (s.prefs.ActiveProvider != oldProvider && s.prefs.ActiveProvider == core.ProviderAntigravity)
 	agToggledOn = s.prefs.AGOfficialEnabled && !oldAGOfficial
-	if agBrainChanged && s.agIndex != nil {
-		s.agIndex.SetBrainDir(newAGBrain)
-		s.agIndexDir = newAGBrain
+	if agBrainChanged || agCLIConfigChanged {
+		if s.agIndex != nil {
+			sources := agTranscriptSources(s.prefs.AGBrainDir, s.prefs.AGCLIConfigDir)
+			s.agIndex.SetSources(sources)
+			s.agIndexDir = agTranscriptSourcesKey(sources)
+		}
 	}
 
 	if claudeDirChanged {

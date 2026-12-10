@@ -58,13 +58,14 @@ func TestStoreAntigravityRefreshAndSwitchProvider(t *testing.T) {
 	prefs.AGCLIConfigDir = cliDir
 
 	s := &Store{
-		dataDir:   tmp,
-		prefsPath: filepath.Join(tmp, "prefs.json"),
-		indexPath: filepath.Join(tmp, "index.gob"),
-		statePath: filepath.Join(tmp, "state.json"),
-		prefs:     prefs,
-		index:     core.NewUsageIndex(),
-		pstate:    persistedState{Budget: core.NewRequestBudget(now)},
+		dataDir:                 tmp,
+		prefsPath:               filepath.Join(tmp, "prefs.json"),
+		indexPath:               filepath.Join(tmp, "index.gob"),
+		statePath:               filepath.Join(tmp, "state.json"),
+		prefs:                   prefs,
+		index:                   core.NewUsageIndex(),
+		pstate:                  persistedState{Budget: core.NewRequestBudget(now)},
+		agCredScopePathOverride: filepath.Join(tmp, "credential-user-scope"),
 	}
 
 	s.SetActiveProvider(core.ProviderAntigravity)
@@ -301,13 +302,14 @@ func TestStoreAntigravityAccountSwitchIsolatesLocalStatsAndWeeklyBasis(t *testin
 	prefs.AGCLIConfigDir = cliDir
 
 	s := &Store{
-		dataDir:   tmp,
-		prefsPath: filepath.Join(tmp, "prefs.json"),
-		indexPath: filepath.Join(tmp, "index.gob"),
-		statePath: filepath.Join(tmp, "state.json"),
-		prefs:     prefs,
-		index:     core.NewUsageIndex(),
-		pstate:    persistedState{Budget: core.NewRequestBudget(now)},
+		dataDir:                 tmp,
+		prefsPath:               filepath.Join(tmp, "prefs.json"),
+		indexPath:               filepath.Join(tmp, "index.gob"),
+		statePath:               filepath.Join(tmp, "state.json"),
+		prefs:                   prefs,
+		index:                   core.NewUsageIndex(),
+		pstate:                  persistedState{Budget: core.NewRequestBudget(now)},
+		agCredScopePathOverride: filepath.Join(tmp, "credential-user-scope"),
 	}
 
 	// 1. Refresh under Alice: sees Alice's record & saves Alice's full-week basis.
@@ -326,7 +328,8 @@ func TestStoreAntigravityAccountSwitchIsolatesLocalStatsAndWeeklyBasis(t *testin
 	// Adjust Alice's timeline start earlier than aliceTs so Alice retains her record after Bob switch is recorded.
 	s.mu.Lock()
 	s.agLastAlertKey = "gemini-5h:pace"
-	s.agLastSeenTokens = 510000
+	syncedTok := int64(510000)
+	s.agLastSyncedTokens = &syncedTok
 	s.pstate.AGTimeline.Segments[0].Start = aliceTs.Add(-5 * time.Minute)
 	s.mu.Unlock()
 
@@ -468,5 +471,152 @@ func TestClassifyAGAuthProbeFailure(t *testing.T) {
 	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] starting cli", true)
 	if res.Kind != AGSyncAuthRequired {
 		t.Fatalf("expected AuthRequired on clean authenticating timeout, got %+v", res)
+	}
+}
+
+func TestAGSyncWatermarkPlanSwitchAndPriorPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	brainDir := filepath.Join(tmp, "brain")
+	cliDir := filepath.Join(tmp, "cli")
+	convDir := filepath.Join(brainDir, "conv-wm", ".system_generated", "logs")
+	_ = os.MkdirAll(convDir, 0o755)
+	_ = os.MkdirAll(cliDir, 0o755)
+
+	now := time.Now().UTC()
+	transcriptPath := filepath.Join(convDir, "transcript.jsonl")
+	rec1 := `{"created_at":"` + now.Add(-10*time.Minute).Format(time.RFC3339) + `","model":"gemini-4-neon","input_tokens":10000,"cache_read_tokens":200000,"output_tokens":5000}` + "\n"
+	_ = os.WriteFile(transcriptPath, []byte(rec1), 0o644)
+
+	snapPath := filepath.Join(cliDir, "usage-monitor-snapshot.json")
+	snapPro := `{"plan_tier":"Pro","email":"wm@example.com","quota":{"gemini-5h":{"remaining_fraction":0.7,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.8,"reset_in_seconds":345600}},"_captured_at":"` + now.Add(-5*time.Minute).Format(time.RFC3339) + `"}`
+	_ = os.WriteFile(snapPath, []byte(snapPro), 0o644)
+
+	prefs := core.DefaultPreferences()
+	prefs.AGOfficialEnabled = false
+	prefs.AGBrainDir = brainDir
+	prefs.AGCLIConfigDir = cliDir
+
+	s := &Store{
+		dataDir:                 tmp,
+		prefsPath:               filepath.Join(tmp, "prefs.json"),
+		indexPath:               filepath.Join(tmp, "index.gob"),
+		statePath:               filepath.Join(tmp, "state.json"),
+		prefs:                   prefs,
+		index:                   core.NewUsageIndex(),
+		pstate:                  persistedState{Budget: core.NewRequestBudget(now)},
+		agCredScopePathOverride: filepath.Join(tmp, "credential-user-scope"),
+	}
+
+	s.RefreshAntigravity(false)
+	s.mu.RLock()
+	if s.agLastSyncedTokens == nil || *s.agLastSyncedTokens != 215000 {
+		s.mu.RUnlock()
+		t.Fatalf("expected initial synced token watermark 215000, got %+v", s.agLastSyncedTokens)
+	}
+	s.mu.RUnlock()
+
+	// Switching plan_tier from Pro to Ultra for the same account clears stale Pro saved basis.
+	snapUltra := `{"plan_tier":"Ultra","email":"wm@example.com","quota":{"gemini-5h":{"remaining_fraction":0.99,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.995,"reset_in_seconds":345600}},"_captured_at":"` + now.Format(time.RFC3339) + `"}`
+	_ = os.WriteFile(snapPath, []byte(snapUltra), 0o644)
+	s.RefreshAntigravity(false)
+	st := s.ViewState()
+	if st.AG.SavedFullWeekCostUSD != 0 {
+		t.Fatalf("expected Pro->Ultra plan switch on same account to clear saved Pro basis, got %v", st.AG.SavedFullWeekCostUSD)
+	}
+}
+
+func TestAGOfflineAccountSwitchUsesCredScopeModTimeAndBackdates(t *testing.T) {
+	tmp := t.TempDir()
+	brainDir := filepath.Join(tmp, "brain")
+	cliDir := filepath.Join(tmp, "cli")
+	convDir := filepath.Join(brainDir, "conv-off", ".system_generated", "logs")
+	_ = os.MkdirAll(convDir, 0o755)
+	_ = os.MkdirAll(cliDir, 0o755)
+
+	now := time.Now().UTC()
+	prevStart := now.Add(-48 * time.Hour)
+	credSwitchAt := now.Add(-20 * time.Hour)
+	offlineTurn1 := now.Add(-10 * time.Hour)
+	offlineTurn2 := now.Add(-1 * time.Hour)
+
+	scopeFile := filepath.Join(tmp, "credential-user-scope")
+	if err := os.WriteFile(scopeFile, []byte("scope-alice"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(scopeFile, credSwitchAt, credSwitchAt); err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptPath := filepath.Join(convDir, "transcript.jsonl")
+	rec1 := `{"created_at":"` + offlineTurn1.Format(time.RFC3339) + `","model":"gemini-4-neon","input_tokens":10000,"cache_read_tokens":0,"output_tokens":1000}` + "\n"
+	rec2 := `{"created_at":"` + offlineTurn2.Format(time.RFC3339) + `","model":"gemini-4-neon","input_tokens":10000,"cache_read_tokens":0,"output_tokens":1000}` + "\n"
+	_ = os.WriteFile(transcriptPath, []byte(rec1+rec2), 0o644)
+
+	snapPath := filepath.Join(cliDir, "usage-monitor-snapshot.json")
+	snapAlice := `{"plan_tier":"Pro","email":"alice@example.com","quota":{"gemini-5h":{"remaining_fraction":0.8,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.7,"reset_in_seconds":345600}},"_captured_at":"` + now.Format(time.RFC3339) + `"}`
+	_ = os.WriteFile(snapPath, []byte(snapAlice), 0o644)
+
+	prefs := core.DefaultPreferences()
+	prefs.AGOfficialEnabled = false
+	prefs.AGBrainDir = brainDir
+	prefs.AGCLIConfigDir = cliDir
+
+	// 1. Cold start offline switch: previous timeline ended on Bob, snapshot now says Alice,
+	// and credential-user-scope was modified at credSwitchAt (-20h). Both offline turns must attribute to Alice.
+	s1 := &Store{
+		dataDir:   tmp,
+		prefsPath: filepath.Join(tmp, "prefs.json"),
+		indexPath: filepath.Join(tmp, "index.gob"),
+		statePath: filepath.Join(tmp, "state.json"),
+		prefs:     prefs,
+		index:     core.NewUsageIndex(),
+		pstate: persistedState{
+			Budget: core.NewRequestBudget(now),
+			AGTimeline: core.AGAccountTimeline{
+				Segments: []core.AGAccountSegment{
+					{Email: "bob@example.com", Start: prevStart},
+				},
+			},
+		},
+		agCredScopePathOverride: scopeFile,
+	}
+	s1.RefreshAntigravity(false)
+	st1 := s1.ViewState()
+	if st1.AG.LocalReport.Week.RequestCount != 2 {
+		t.Fatalf("expected offline switch attributed 2 week requests to Alice via credScope mtime, got %d", st1.AG.LocalReport.Week.RequestCount)
+	}
+	if len(s1.pstate.AGTimeline.Segments) != 2 || !s1.pstate.AGTimeline.Segments[1].Start.Equal(credSwitchAt.UTC()) {
+		t.Fatalf("expected Alice segment start pinned to credSwitchAt %v, got %+v", credSwitchAt.UTC(), s1.pstate.AGTimeline.Segments)
+	}
+
+	// 2. Retroactive self-heal: persisted state already recorded Alice switch late at now-2m,
+	// leaving the -10h/-1h records outside; refresh must backdate segment to credSwitchAt.
+	lateSwitchAt := now.Add(-2 * time.Minute).UTC()
+	s2 := &Store{
+		dataDir:   tmp,
+		prefsPath: filepath.Join(tmp, "prefs2.json"),
+		indexPath: filepath.Join(tmp, "index2.gob"),
+		statePath: filepath.Join(tmp, "state2.json"),
+		prefs:     prefs,
+		index:     core.NewUsageIndex(),
+		pstate: persistedState{
+			Budget: core.NewRequestBudget(now),
+			AGTimeline: core.AGAccountTimeline{
+				HasSwitched: true,
+				Segments: []core.AGAccountSegment{
+					{Email: "bob@example.com", Start: prevStart, End: &lateSwitchAt},
+					{Email: "alice@example.com", Start: lateSwitchAt},
+				},
+			},
+		},
+		agCredScopePathOverride: scopeFile,
+	}
+	s2.RefreshAntigravity(false)
+	st2 := s2.ViewState()
+	if st2.AG.LocalReport.Week.RequestCount != 2 {
+		t.Fatalf("expected backdated timeline to recover 2 week requests for Alice, got %d", st2.AG.LocalReport.Week.RequestCount)
+	}
+	if !s2.pstate.AGTimeline.Segments[1].Start.Equal(credSwitchAt.UTC()) || s2.pstate.AGTimeline.Segments[0].End == nil || !s2.pstate.AGTimeline.Segments[0].End.Equal(credSwitchAt.UTC()) {
+		t.Fatalf("expected backdated boundary %v, got %+v", credSwitchAt.UTC(), s2.pstate.AGTimeline.Segments)
 	}
 }

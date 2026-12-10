@@ -71,6 +71,27 @@ func (t *AGAccountTimeline) Observe(email string, at time.Time) (changed bool, s
 	return true, true
 }
 
+// BackdateActiveSegment moves the active switch boundary backward to credMod when an offline
+// account switch was initially recorded late using snapshot capture time on launch.
+func (t *AGAccountTimeline) BackdateActiveSegment(email string, credMod time.Time) bool {
+	if len(t.Segments) < 2 || credMod.IsZero() {
+		return false
+	}
+	last := &t.Segments[len(t.Segments)-1]
+	prev := &t.Segments[len(t.Segments)-2]
+	if NormalizeAGEmail(last.Email) != NormalizeAGEmail(email) || last.End != nil {
+		return false
+	}
+	u := credMod.UTC()
+	if !u.After(prev.Start.Add(time.Minute)) || !u.Before(last.Start) {
+		return false
+	}
+	endCopy := u
+	prev.End = &endCopy
+	last.Start = u
+	return true
+}
+
 func (t *AGAccountTimeline) prune(nowUTC time.Time) {
 	if len(t.Segments) <= agTimelineMinKeep {
 		return

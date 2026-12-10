@@ -32,16 +32,19 @@ const (
 )
 
 type AGPluginViewState struct {
-	Status           AGPluginStatusKind
-	Installed        bool
-	InstalledVersion string
-	LatestVersion    string
-	HasUpdate        bool
-	InstallDir       string
-	NodeAvailable    bool
-	NodeVersion      string
-	NodeMajor        int
-	Message          string
+	Status               AGPluginStatusKind
+	Installed            bool
+	InstalledVersion     string
+	LatestVersion        string
+	HasUpdate            bool
+	InstallDir           string
+	NodeAvailable        bool
+	NodeVersion          string
+	NodeMajor            int
+	NodePath             string
+	ConfiguredNodePath   string
+	ConfiguredNodeBroken bool
+	Message              string
 }
 
 func (s *Store) agPluginDirLocked() string {
@@ -56,16 +59,19 @@ func (s *Store) agPluginViewStateLocked() AGPluginViewState {
 		strings.TrimSpace(s.agPluginLatestVer) != "" &&
 		core.IsNewerVersion(s.agPluginInstalledVer, s.agPluginLatestVer)
 	return AGPluginViewState{
-		Status:           s.agPluginStatus,
-		Installed:        s.agPluginInstalled,
-		InstalledVersion: s.agPluginInstalledVer,
-		LatestVersion:    s.agPluginLatestVer,
-		HasUpdate:        hasUpd,
-		InstallDir:       s.agPluginDirLocked(),
-		NodeAvailable:    s.agPluginNodeOK,
-		NodeVersion:      s.agPluginNodeVer,
-		NodeMajor:        s.agPluginNodeMajor,
-		Message:          s.agPluginMessage,
+		Status:               s.agPluginStatus,
+		Installed:            s.agPluginInstalled,
+		InstalledVersion:     s.agPluginInstalledVer,
+		LatestVersion:        s.agPluginLatestVer,
+		HasUpdate:            hasUpd,
+		InstallDir:           s.agPluginDirLocked(),
+		NodeAvailable:        s.agPluginNodeOK,
+		NodeVersion:          s.agPluginNodeVer,
+		NodeMajor:            s.agPluginNodeMajor,
+		NodePath:             s.agPluginNodePath,
+		ConfiguredNodePath:   s.agPluginConfiguredNode,
+		ConfiguredNodeBroken: s.agPluginConfiguredBroken,
+		Message:              s.agPluginMessage,
 	}
 }
 
@@ -77,7 +83,12 @@ func (s *Store) RefreshAGPluginStatus() {
 		s.mu.RUnlock()
 
 		ver, ok := core.ReadInstalledAGPlugin(dir)
-		nodeVer, nodeMaj, nodeOK := core.DetectNodeVersion()
+		nodePath, nodeVer, nodeMaj, nodeOK := core.LocateNodeBinary()
+		var cfgNode string
+		var cfgBroken bool
+		if ok {
+			cfgNode, cfgBroken = core.ReadAGPluginConfiguredNode(dir)
+		}
 
 		s.mu.Lock()
 		s.agPluginInstalled = ok
@@ -85,6 +96,9 @@ func (s *Store) RefreshAGPluginStatus() {
 		s.agPluginNodeOK = nodeOK
 		s.agPluginNodeVer = nodeVer
 		s.agPluginNodeMajor = nodeMaj
+		s.agPluginNodePath = nodePath
+		s.agPluginConfiguredNode = cfgNode
+		s.agPluginConfiguredBroken = cfgBroken
 		s.mu.Unlock()
 		s.notify()
 	}()
@@ -286,6 +300,11 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 		return
 	}
 
+	nodePath, nodeVer, nodeMaj, nodeOK := core.LocateNodeBinary()
+	if nodeOK && nodeMaj >= 20 && nodePath != "" {
+		_ = core.RewriteAGPluginMCPNodeCommand(stageDir, nodePath)
+	}
+
 	backupDir := ""
 	if _, err := os.Lstat(installDir); err == nil {
 		backupDir = filepath.Join(parentDir, fmt.Sprintf(".ag-plugin-bak-%d", time.Now().UnixNano()))
@@ -308,7 +327,11 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 	}
 
 	installedVer, installedOK := core.ReadInstalledAGPlugin(installDir)
-	nodeVer, nodeMaj, nodeOK := core.DetectNodeVersion()
+	var cfgNode string
+	var cfgBroken bool
+	if installedOK {
+		cfgNode, cfgBroken = core.ReadAGPluginConfiguredNode(installDir)
+	}
 
 	s.mu.Lock()
 	s.agPluginInstalled = installedOK
@@ -316,6 +339,9 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 	s.agPluginNodeOK = nodeOK
 	s.agPluginNodeVer = nodeVer
 	s.agPluginNodeMajor = nodeMaj
+	s.agPluginNodePath = nodePath
+	s.agPluginConfiguredNode = cfgNode
+	s.agPluginConfiguredBroken = cfgBroken
 	s.agPluginStatus = AGPluginDone
 	if zh {
 		s.agPluginMessage = fmt.Sprintf("已安装 v%s。在 Antigravity 窗口内无需重启即可加载（若未显示侧边栏图标请按 Ctrl+R 重载窗口）。", installedVer)
@@ -378,6 +404,8 @@ func (s *Store) runUninstallAGPlugin() {
 	s.mu.Lock()
 	s.agPluginInstalled = false
 	s.agPluginInstalledVer = ""
+	s.agPluginConfiguredNode = ""
+	s.agPluginConfiguredBroken = false
 	s.agPluginStatus = AGPluginDone
 	if zh {
 		s.agPluginMessage = "已彻底卸载插件及缓存数据；若 Antigravity 正在运行，可按 Ctrl+R 重载窗口清除图标缓存。"

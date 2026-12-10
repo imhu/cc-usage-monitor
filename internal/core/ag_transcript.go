@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -221,21 +222,78 @@ type agTimingCacheEntry struct {
 	timings map[int]AGStepTiming
 }
 
-// AGTranscriptIndex incrementally indexes ~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl.
+type agGenMetadataCacheEntry struct {
+	dbSignature         string
+	rows                []AGConversationGenMetadataRow
+	consecutiveFailures int
+}
+
+// AGTranscriptSource pairs one brain transcript root with its companion conversations DB folder.
+type AGTranscriptSource struct {
+	BrainDir         string
+	ConversationsDir string
+}
+
+// AGTranscriptIndex incrementally indexes desktop and CLI brain/<id>/.system_generated/logs/transcript.jsonl.
 type AGTranscriptIndex struct {
 	mu          sync.Mutex
-	brainDir    string
+	sources     []AGTranscriptSource
 	ledger      *AGUsageLedger
 	cursors     map[string]*agFileCursor
 	timingCache map[string]*agTimingCacheEntry
+	genCache    map[string]*agGenMetadataCacheEntry
 }
 
 func NewAGTranscriptIndex(brainDir string) *AGTranscriptIndex {
+	var sources []AGTranscriptSource
+	if strings.TrimSpace(brainDir) != "" {
+		sources = []AGTranscriptSource{{
+			BrainDir:         brainDir,
+			ConversationsDir: filepath.Join(filepath.Dir(brainDir), "conversations"),
+		}}
+	}
+	return NewAGTranscriptIndexWithSources(sources)
+}
+
+func NewAGTranscriptIndexWithSources(sources []AGTranscriptSource) *AGTranscriptIndex {
 	return &AGTranscriptIndex{
-		brainDir:    brainDir,
+		sources:     cloneAGTranscriptSources(sources),
 		cursors:     map[string]*agFileCursor{},
 		timingCache: map[string]*agTimingCacheEntry{},
+		genCache:    map[string]*agGenMetadataCacheEntry{},
 	}
+}
+
+func cloneAGTranscriptSources(in []AGTranscriptSource) []AGTranscriptSource {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]AGTranscriptSource, 0, len(in))
+	for _, s := range in {
+		b := strings.TrimSpace(s.BrainDir)
+		if b == "" {
+			continue
+		}
+		c := strings.TrimSpace(s.ConversationsDir)
+		if c == "" {
+			c = filepath.Join(filepath.Dir(b), "conversations")
+		}
+		out = append(out, AGTranscriptSource{BrainDir: b, ConversationsDir: c})
+	}
+	return out
+}
+
+func agSourcesEqual(a, b []AGTranscriptSource) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(a[i].BrainDir, b[i].BrainDir) ||
+			!strings.EqualFold(a[i].ConversationsDir, b[i].ConversationsDir) {
+			return false
+		}
+	}
+	return true
 }
 
 func (idx *AGTranscriptIndex) SetLedger(ledger *AGUsageLedger) {
@@ -258,34 +316,54 @@ func (idx *AGTranscriptIndex) Reset() {
 	defer idx.mu.Unlock()
 	idx.cursors = map[string]*agFileCursor{}
 	idx.timingCache = map[string]*agTimingCacheEntry{}
+	idx.genCache = map[string]*agGenMetadataCacheEntry{}
 }
 
 func (idx *AGTranscriptIndex) SetBrainDir(brainDir string) {
+	var sources []AGTranscriptSource
+	if strings.TrimSpace(brainDir) != "" {
+		sources = []AGTranscriptSource{{
+			BrainDir:         brainDir,
+			ConversationsDir: filepath.Join(filepath.Dir(brainDir), "conversations"),
+		}}
+	}
+	idx.SetSources(sources)
+}
+
+func (idx *AGTranscriptIndex) SetSources(sources []AGTranscriptSource) {
+	norm := cloneAGTranscriptSources(sources)
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if !strings.EqualFold(idx.brainDir, brainDir) {
-		idx.brainDir = brainDir
+	if !agSourcesEqual(idx.sources, norm) {
+		idx.sources = norm
 		idx.cursors = map[string]*agFileCursor{}
 		idx.timingCache = map[string]*agTimingCacheEntry{}
+		idx.genCache = map[string]*agGenMetadataCacheEntry{}
 	}
+}
+
+func shouldPreferAGRecords(candidate, existing []AGTranscriptRecord) bool {
+	if len(candidate) != len(existing) {
+		return len(candidate) > len(existing)
+	}
+	var candLatest, existLatest time.Time
+	if len(candidate) > 0 {
+		candLatest = candidate[len(candidate)-1].Timestamp
+	}
+	if len(existing) > 0 {
+		existLatest = existing[len(existing)-1].Timestamp
+	}
+	return candLatest.After(existLatest)
 }
 
 func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversationCount int) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if idx.brainDir == "" {
+	if len(idx.sources) == 0 {
 		idx.cursors = map[string]*agFileCursor{}
 		idx.timingCache = map[string]*agTimingCacheEntry{}
-		if idx.ledger != nil {
-			return idx.ledger.MergeAndPersist(nil, time.Now(), false)
-		}
-		return nil, 0
-	}
-	entries, err := os.ReadDir(idx.brainDir)
-	if err != nil {
-		idx.cursors = map[string]*agFileCursor{}
-		idx.timingCache = map[string]*agTimingCacheEntry{}
+		idx.genCache = map[string]*agGenMetadataCacheEntry{}
 		if idx.ledger != nil {
 			return idx.ledger.MergeAndPersist(nil, time.Now(), false)
 		}
@@ -295,100 +373,144 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 	if idx.timingCache == nil {
 		idx.timingCache = map[string]*agTimingCacheEntry{}
 	}
-	convDir := filepath.Join(filepath.Dir(idx.brainDir), "conversations")
+	if idx.genCache == nil {
+		idx.genCache = map[string]*agGenMetadataCacheEntry{}
+	}
+
 	recentCutoff := time.Now().Add(-2 * time.Hour)
-	activePaths := make(map[string]bool, len(entries))
-	convIDs := make(map[string]bool, len(entries))
-	recentConvs := make(map[string]bool)
-	liveByConv := map[string][]AGTranscriptRecord{}
+	activePaths := make(map[string]bool)
+	activeTimingKeys := make(map[string]bool)
+	activeGenKeys := make(map[string]bool)
 
-	for _, ent := range entries {
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") || !ent.IsDir() {
+	type convCandidate struct {
+		srcIdx      int
+		convDir     string
+		baseRecords []AGTranscriptRecord
+	}
+	chosen := map[string]convCandidate{}
+
+	for srcIdx, src := range idx.sources {
+		entries, err := os.ReadDir(src.BrainDir)
+		if err != nil {
 			continue
 		}
-		transcriptPath := filepath.Join(idx.brainDir, name, ".system_generated", "logs", "transcript.jsonl")
-		info, err := os.Stat(transcriptPath)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		activePaths[transcriptPath] = true
-		fileSize := info.Size()
-		modTime := info.ModTime()
+		for _, ent := range entries {
+			name := ent.Name()
+			if strings.HasPrefix(name, ".") || !ent.IsDir() {
+				continue
+			}
+			transcriptPath := filepath.Join(src.BrainDir, name, ".system_generated", "logs", "transcript.jsonl")
+			info, err := os.Stat(transcriptPath)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			activePaths[transcriptPath] = true
+			fileSize := info.Size()
+			modTime := info.ModTime()
 
-		cur, ok := idx.cursors[transcriptPath]
-		if !ok {
-			var lastModel string
-			recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, 0, name, &lastModel)
-			cur = &agFileCursor{
-				conversationID: name,
-				byteOffset:     newOff,
-				modTime:        modTime,
-				records:        recs,
-				lastKnownModel: lastModel,
-				lastEvent:      lastEv,
-			}
-			idx.cursors[transcriptPath] = cur
-		} else if fileSize < cur.byteOffset {
-			var lastModel string
-			recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, 0, name, &lastModel)
-			cur.conversationID = name
-			cur.byteOffset = newOff
-			cur.modTime = modTime
-			cur.records = recs
-			cur.lastKnownModel = lastModel
-			cur.lastEvent = lastEv
-		} else if fileSize > cur.byteOffset || modTime.After(cur.modTime) {
-			lastModel := cur.lastKnownModel
-			recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, cur.byteOffset, name, &lastModel)
-			cur.conversationID = name
-			cur.byteOffset = newOff
-			cur.modTime = modTime
-			cur.lastKnownModel = lastModel
-			if lastEv != nil {
-				cur.lastEvent = lastEv
-			}
-			if len(recs) > 0 {
-				var firstNewKnown string
-				for _, r := range recs {
-					if !strings.EqualFold(r.Model, "unknown") && strings.TrimSpace(r.Model) != "" {
-						firstNewKnown = r.Model
-						break
-					}
+			cur, ok := idx.cursors[transcriptPath]
+			if !ok {
+				var lastModel string
+				recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, 0, name, &lastModel)
+				cur = &agFileCursor{
+					conversationID: name,
+					byteOffset:     newOff,
+					modTime:        modTime,
+					records:        recs,
+					lastKnownModel: lastModel,
+					lastEvent:      lastEv,
 				}
-				if firstNewKnown != "" {
-					for i := range cur.records {
-						if strings.EqualFold(cur.records[i].Model, "unknown") {
-							cur.records[i].Model = firstNewKnown
+				idx.cursors[transcriptPath] = cur
+			} else if fileSize < cur.byteOffset {
+				var lastModel string
+				recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, 0, name, &lastModel)
+				cur.conversationID = name
+				cur.byteOffset = newOff
+				cur.modTime = modTime
+				cur.records = recs
+				cur.lastKnownModel = lastModel
+				cur.lastEvent = lastEv
+			} else if fileSize > cur.byteOffset || modTime.After(cur.modTime) {
+				lastModel := cur.lastKnownModel
+				recs, newOff, lastEv := readAGTranscriptSlice(transcriptPath, cur.byteOffset, name, &lastModel)
+				cur.conversationID = name
+				cur.byteOffset = newOff
+				cur.modTime = modTime
+				cur.lastKnownModel = lastModel
+				if lastEv != nil {
+					cur.lastEvent = lastEv
+				}
+				if len(recs) > 0 {
+					var firstNewKnown string
+					for _, r := range recs {
+						if !strings.EqualFold(r.Model, "unknown") && strings.TrimSpace(r.Model) != "" {
+							firstNewKnown = r.Model
+							break
 						}
 					}
+					if firstNewKnown != "" {
+						for i := range cur.records {
+							if strings.EqualFold(cur.records[i].Model, "unknown") {
+								cur.records[i].Model = firstNewKnown
+							}
+						}
+					}
+					cur.records = append(cur.records, recs...)
 				}
-				cur.records = append(cur.records, recs...)
+			}
+
+			if len(cur.records) == 0 {
+				continue
+			}
+
+			enriched := cur.records
+			genKey := fmt.Sprintf("%d:%s", srcIdx, name)
+			activeGenKeys[genKey] = true
+			if genRows := idx.genMetadataForLocked(genKey, src.ConversationsDir, name); len(genRows) > 0 {
+				enriched, _ = EnrichAGTranscriptRecords(cur.records, genRows, agDefaultMatchLookahead, true)
+			}
+
+			if existing, seen := chosen[name]; !seen || shouldPreferAGRecords(enriched, existing.baseRecords) {
+				chosen[name] = convCandidate{
+					srcIdx:      srcIdx,
+					convDir:     src.ConversationsDir,
+					baseRecords: enriched,
+				}
 			}
 		}
+	}
 
-		if len(cur.records) > 0 {
-			convIDs[name] = true
-			liveByConv[name] = cur.records
-			var timings map[int]AGStepTiming
-			if agHasRecentRecord(cur.records, recentCutoff) {
-				recentConvs[name] = true
-				timings = idx.stepTimingsForLocked(convDir, name)
-			}
-			if len(timings) > 0 {
-				for _, rec := range cur.records {
-					if rec.HasStepIndex {
-						if tm, found := timings[rec.StepIndex]; found {
+	liveByConv := make(map[string][]AGTranscriptRecord, len(chosen))
+	convIDs := make(map[string]bool, len(chosen))
+	for name, cand := range chosen {
+		convIDs[name] = true
+		liveByConv[name] = cand.baseRecords
+
+		var timings map[int]AGStepTiming
+		if agHasRecentRecord(cand.baseRecords, recentCutoff) {
+			tKey := fmt.Sprintf("%d:%s", cand.srcIdx, name)
+			activeTimingKeys[tKey] = true
+			timings = idx.stepTimingsForLocked(tKey, cand.convDir, name)
+		}
+		if len(timings) > 0 {
+			for _, rec := range cand.baseRecords {
+				if rec.HasStepIndex {
+					if tm, found := timings[rec.StepIndex]; found {
+						if !rec.HasTTFT && tm.TTFTMs > 0 {
 							rec.TTFTMs = tm.TTFTMs
+						}
+						if rec.DurationMs == 0 {
 							rec.DurationMs = tm.DurationMs
+						}
+						if rec.DecodeMs == 0 {
 							rec.DecodeMs = tm.DecodeMs
 						}
 					}
-					records = append(records, rec)
 				}
-			} else {
-				records = append(records, cur.records...)
+				records = append(records, rec)
 			}
+		} else {
+			records = append(records, cand.baseRecords...)
 		}
 	}
 
@@ -397,15 +519,20 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 			delete(idx.cursors, path)
 		}
 	}
-	for convID := range idx.timingCache {
-		if !recentConvs[convID] {
-			delete(idx.timingCache, convID)
+	for tKey := range idx.timingCache {
+		if !activeTimingKeys[tKey] {
+			delete(idx.timingCache, tKey)
+		}
+	}
+	for gKey := range idx.genCache {
+		if !activeGenKeys[gKey] {
+			delete(idx.genCache, gKey)
 		}
 	}
 
 	if idx.ledger != nil {
 		merged, totalConvs := idx.ledger.MergeAndPersist(liveByConv, time.Now(), false)
-		// Preserve live records' StepIndex / TTFTMs / DurationMs / DecodeMs while appending archived conversations.
+		// Preserve live records' StepIndex / DecodeMs / DurationMs while appending archived conversations.
 		for _, rec := range merged {
 			if _, isLive := liveByConv[rec.ConversationID]; !isLive {
 				records = append(records, rec)
@@ -417,6 +544,46 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 	return records, len(convIDs)
 }
 
+func (idx *AGTranscriptIndex) genMetadataForLocked(cacheKey, convDir, convID string) []AGConversationGenMetadataRow {
+	if convDir == "" || !isValidAGConversationID(convID) {
+		return nil
+	}
+	dbPath := filepath.Join(convDir, convID+".db")
+	sig, _, ok := agConversationDBSignature(dbPath)
+	if !ok {
+		delete(idx.genCache, cacheKey)
+		return nil
+	}
+	cached := idx.genCache[cacheKey]
+	if cached != nil && cached.dbSignature == sig {
+		if cached.consecutiveFailures >= 3 || len(cached.rows) > 0 || cached.consecutiveFailures == 0 {
+			return cached.rows
+		}
+	}
+
+	rows, readSig, transientErr := ReadAGConversationGenMetadata(dbPath)
+	if transientErr {
+		fails := 1
+		var prevRows []AGConversationGenMetadataRow
+		if cached != nil && cached.dbSignature == readSig {
+			fails = cached.consecutiveFailures + 1
+			prevRows = cached.rows
+		}
+		idx.genCache[cacheKey] = &agGenMetadataCacheEntry{
+			dbSignature:         readSig,
+			rows:                prevRows,
+			consecutiveFailures: fails,
+		}
+		return prevRows
+	}
+	idx.genCache[cacheKey] = &agGenMetadataCacheEntry{
+		dbSignature:         readSig,
+		rows:                rows,
+		consecutiveFailures: 0,
+	}
+	return rows
+}
+
 func agHasRecentRecord(recs []AGTranscriptRecord, cutoff time.Time) bool {
 	for i := len(recs) - 1; i >= 0; i-- {
 		if !recs[i].Timestamp.Before(cutoff) {
@@ -426,7 +593,7 @@ func agHasRecentRecord(recs []AGTranscriptRecord, cutoff time.Time) bool {
 	return false
 }
 
-func (idx *AGTranscriptIndex) stepTimingsForLocked(convDir, convID string) map[int]AGStepTiming {
+func (idx *AGTranscriptIndex) stepTimingsForLocked(cacheKey, convDir, convID string) map[int]AGStepTiming {
 	if convDir == "" || convID == "" {
 		return nil
 	}
@@ -442,7 +609,7 @@ func (idx *AGTranscriptIndex) stepTimingsForLocked(convDir, convID string) map[i
 		walMod = walInfo.ModTime()
 	}
 
-	if cached, ok := idx.timingCache[convID]; ok &&
+	if cached, ok := idx.timingCache[cacheKey]; ok &&
 		cached.dbSize == dbInfo.Size() && cached.dbMod.Equal(dbInfo.ModTime()) &&
 		cached.walSize == walSize && cached.walMod.Equal(walMod) {
 		return cached.timings
@@ -450,12 +617,12 @@ func (idx *AGTranscriptIndex) stepTimingsForLocked(convDir, convID string) map[i
 
 	timings, err := ReadAGConversationStepTimings(dbPath)
 	if err != nil {
-		if cached, ok := idx.timingCache[convID]; ok {
+		if cached, ok := idx.timingCache[cacheKey]; ok {
 			return cached.timings
 		}
 		return nil
 	}
-	idx.timingCache[convID] = &agTimingCacheEntry{
+	idx.timingCache[cacheKey] = &agTimingCacheEntry{
 		dbSize:  dbInfo.Size(),
 		dbMod:   dbInfo.ModTime(),
 		walSize: walSize,

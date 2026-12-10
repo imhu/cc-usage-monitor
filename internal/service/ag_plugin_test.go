@@ -110,6 +110,21 @@ func TestAGPluginInstallVerifyAndUninstall(t *testing.T) {
 		t.Fatalf("expected plugin v0.2.1 installed, got %+v", st.AGPlugin)
 	}
 
+	// 2b. Verify RewriteAGPluginMCPNodeCommand & ReadAGPluginConfiguredNode broken-path detection.
+	fakeNode := filepath.Join(tmp, "node.exe")
+	_ = os.WriteFile(fakeNode, []byte("exe"), 0o755)
+	_ = os.WriteFile(filepath.Join(installDir, "mcp_config.json"), []byte(`{"mcpServers":{"ag":{"command":"node"}}}`), 0o644)
+	if err := core.RewriteAGPluginMCPNodeCommand(installDir, fakeNode); err != nil {
+		t.Fatalf("RewriteAGPluginMCPNodeCommand failed: %v", err)
+	}
+	if cmd, broken := core.ReadAGPluginConfiguredNode(installDir); cmd != fakeNode || broken {
+		t.Fatalf("expected valid configured node %q, got cmd=%q broken=%v", fakeNode, cmd, broken)
+	}
+	_ = os.Remove(fakeNode)
+	if cmd, broken := core.ReadAGPluginConfiguredNode(installDir); cmd != fakeNode || !broken {
+		t.Fatalf("expected broken configured node after removal, got cmd=%q broken=%v", cmd, broken)
+	}
+
 	// 3. Uninstall removes target plugin while preserving sibling plugins.
 	s.runUninstallAGPlugin()
 	st = s.ViewState()
