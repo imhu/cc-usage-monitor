@@ -14,12 +14,81 @@ import (
 	"ccmonitor/internal/service"
 )
 
+func agRoutingSummaryTooltip(r *core.AGDashboardRoutingSummary, zh bool) string {
+	if r == nil || r.Status == core.AGRoutingOK {
+		return ""
+	}
+	lines := []string{tr(zh, "近 24 小时路由检测", "Routing check (24h)")}
+	if r.HardCount > 0 {
+		lines = append(lines, tr(zh,
+			fmt.Sprintf("确认异常: %d 次", r.HardCount),
+			fmt.Sprintf("Confirmed: %d", r.HardCount)))
+	}
+	if r.SuspectedCount > 0 {
+		lines = append(lines, tr(zh,
+			fmt.Sprintf("疑似漂移: %d 次", r.SuspectedCount),
+			fmt.Sprintf("Suspected: %d", r.SuspectedCount)))
+	}
+	if r.LatestAnomaly != nil {
+		title := strings.TrimSpace(r.LatestAnomaly.SummaryEn)
+		detail := strings.TrimSpace(r.LatestAnomaly.DetailEn)
+		if zh {
+			title = strings.TrimSpace(r.LatestAnomaly.SummaryZh)
+			detail = strings.TrimSpace(r.LatestAnomaly.DetailZh)
+		}
+		sessTitle := strings.TrimSpace(r.LatestSessionTitle)
+		if sessTitle == "" && r.LatestSessionID != "" {
+			if len(r.LatestSessionID) > 8 {
+				sessTitle = r.LatestSessionID[:8]
+			} else {
+				sessTitle = r.LatestSessionID
+			}
+		}
+		if sessTitle == "" {
+			sessTitle = tr(zh, "最近异常", "Latest")
+		} else if tr := []rune(sessTitle); len(tr) > 24 {
+			sessTitle = string(tr[:23]) + "…"
+		}
+		lines = append(lines, fmt.Sprintf("%s · #%d", sessTitle, r.LatestAnomaly.TurnIndex))
+		if title != "" {
+			lines = append(lines, title)
+		}
+		if detail != "" {
+			lines = append(lines, detail)
+		}
+	}
+	lines = append(lines, tr(zh, "可在 Antigravity 插件查看逐轮详情", "Inspect per-turn details in the Antigravity plugin"))
+	return strings.Join(lines, "\n")
+}
+
 func (m *PopoverModel) renderAGHeader(c *ui.Context, st service.ViewState, now time.Time, zh bool) {
 	off := st.AG.OfficialReport
 	local := st.AG.LocalReport
 	ui.Row(c).FillWidth().Height(24).Margin(0, 0, 10, 0).Gap(8).AlignItems(ui.Center).Children(func() {
 		m.renderProviderTrigger(c, st, now, zh)
 		ui.Spacer(c)
+
+		if rs := local.RoutingSummary; rs != nil && rs.Status != core.AGRoutingOK {
+			isHard := rs.Status == core.AGRoutingHard
+			tint := ColorWarning
+			cnt := rs.SuspectedCount
+			lbl := tr(zh, "疑似漂移", "Drift")
+			if isHard {
+				tint = ColorCritical
+				cnt = rs.HardCount
+				lbl = tr(zh, "路由异常", "Routing")
+			}
+			if cnt > 1 {
+				lbl = fmt.Sprintf("%s %d", lbl, cnt)
+			}
+			pill := ui.Row(c.Key("ag-hdr-routing")).Height(16).Padding(0, 6).Radius(8).Gap(4).Center().
+				Background(tint.Alpha(0.14)).Border(0.75, tint.Alpha(0.32)).
+				Tooltip(agRoutingSummaryTooltip(rs, zh))
+			pill.Children(func() {
+				ui.Box(c).Size(5.5, 5.5).Radius(2.75).Background(tint)
+				ui.Text(c, lbl).FontSize(10.5).FontWeight(600).TextColor(tint).FontFeatures("tnum").SingleLine()
+			})
+		}
 
 		if off.PlanTier != "" {
 			badgeRow := ui.Row(c).Gap(7).AlignItems(ui.Center)
@@ -48,8 +117,12 @@ func agPlanTooltip(st service.ViewState, zh bool) string {
 	if off.PlanTier != "" {
 		parts = append(parts, tr(zh, "订阅方案: ", "Plan: ")+off.PlanTier)
 	}
-	if off.Email != "" {
-		parts = append(parts, tr(zh, "账号: ", "Account: ")+off.Email)
+	activeEmail := strings.TrimSpace(st.AG.ActiveEmail)
+	if activeEmail == "" {
+		activeEmail = strings.TrimSpace(off.Email)
+	}
+	if activeEmail != "" {
+		parts = append(parts, tr(zh, "账号: ", "Account: ")+activeEmail)
 	}
 	if st.Prefs.AGBillingAnchorDay > 0 && st.AG.LocalReport.MonthPeriod != nil {
 		parts = append(parts, tr(zh, fmt.Sprintf("账单日: 每月 %d 日", st.Prefs.AGBillingAnchorDay), fmt.Sprintf("Billing day: Day %d", st.Prefs.AGBillingAnchorDay)))
@@ -98,31 +171,183 @@ func (m *PopoverModel) renderAGBody(c *ui.Context, st service.ViewState, now tim
 	}
 }
 
-func agRunningAgentsTooltip(agents []core.AGRunningAgentInfo, now time.Time, zh bool) string {
+func formatAGAgentRelativeAge(ref time.Time, now time.Time, zh bool) (string, bool) {
+	age := now.Sub(ref)
+	if age < 0 {
+		age = 0
+	}
+	isLongSilent := age >= 20*time.Minute
+	if age < time.Minute {
+		return tr(zh, "刚刚", "now"), isLongSilent
+	}
+	return core.FormatRelative(ref, now, zh), isLongSilent
+}
+
+func agRunningAgentsTooltip(agents []core.AGRunningAgentInfo, activities map[string]core.AGSessionActivitySnapshot, money core.MoneyFormat, now time.Time, zh bool) string {
 	if len(agents) == 0 {
 		return ""
 	}
-	var lines []string
-	for _, a := range agents {
-		line := a.Title
+	lines := []string{tr(zh, fmt.Sprintf("运行中的 Agent（%d）", len(agents)), fmt.Sprintf("Running Agents (%d)", len(agents)))}
+	limit := min(8, len(agents))
+	for i := 0; i < limit; i++ {
+		a := agents[i]
+		act, hasAct := activities[a.ID]
+
+		title := strings.TrimSpace(a.Title)
+		if title == "" {
+			title = a.ID
+		}
+		if r := []rune(title); len(r) > 28 {
+			title = string(r[:27]) + "…"
+		}
+
+		var refTime *time.Time
+		if hasAct && act.LastResponseAt != nil {
+			refTime = act.LastResponseAt
+		} else if a.LastModifiedAt != nil {
+			refTime = a.LastModifiedAt
+		}
+		ageTxt := ""
+		longSilent := false
+		if refTime != nil {
+			ageTxt, longSilent = formatAGAgentRelativeAge(*refTime, now, zh)
+		}
+
+		var rightVal string
 		if a.SubagentCount > 0 {
-			if zh {
-				line += fmt.Sprintf(" (+%d 子任务)", a.SubagentCount)
+			subLbl := tr(zh, fmt.Sprintf("+%d 子任务", a.SubagentCount), fmt.Sprintf("+%d sub", a.SubagentCount))
+			if ageTxt != "" {
+				rightVal = subLbl + " · " + ageTxt
 			} else {
-				line += fmt.Sprintf(" (+%d sub)", a.SubagentCount)
+				rightVal = subLbl
+			}
+		} else if ageTxt != "" {
+			rightVal = ageTxt
+		} else {
+			rightVal = tr(zh, "运行中", "Running")
+		}
+		if longSilent {
+			rightVal += tr(zh, "（静止 >20m）", " (>20m idle)")
+		}
+		lines = append(lines, title+" · "+rightVal)
+
+		if a.Source == core.AGAgentExternal && strings.TrimSpace(a.SourceLabel) != "" {
+			lines = append(lines, "  "+tr(zh, "来源：", "Source: ")+a.SourceLabel)
+		}
+		if !hasAct {
+			continue
+		}
+
+		var line1Parts []string
+		if act.LatestModelDisplay != "" {
+			line1Parts = append(line1Parts, act.LatestModelDisplay)
+		}
+		if act.TodayRequestCount > 0 {
+			turns := tr(zh, fmt.Sprintf("%d 轮", act.TodayRequestCount), fmt.Sprintf("%d turns", act.TodayRequestCount))
+			if act.TodayCostUSD > 0 {
+				line1Parts = append(line1Parts, money.Format(act.TodayCostUSD)+" · "+turns)
+			} else {
+				line1Parts = append(line1Parts, turns)
 			}
 		}
-		if a.LastModifiedAt != nil {
-			line += " · " + core.FormatRelative(*a.LastModifiedAt, now, zh)
+		if act.LatestContextTokens > 0 {
+			line1Parts = append(line1Parts, tr(zh, "上下文 ", "Ctx ")+core.FormatMagnitude(act.LatestContextTokens, zh))
 		}
-		lines = append(lines, line)
+		if len(line1Parts) > 0 {
+			lines = append(lines, "  "+strings.Join(line1Parts, " · "))
+		}
+
+		var line2Parts []string
+		if act.LatestToolName != "" {
+			line2Parts = append(line2Parts, act.LatestToolName)
+		}
+		if act.HasRecentToolCounts() {
+			var counts []string
+			if act.Recent1hEditCount > 0 {
+				counts = append(counts, tr(zh, fmt.Sprintf("编辑 %d", act.Recent1hEditCount), fmt.Sprintf("edit %d", act.Recent1hEditCount)))
+			}
+			if act.Recent1hCommandCount > 0 {
+				counts = append(counts, tr(zh, fmt.Sprintf("命令 %d", act.Recent1hCommandCount), fmt.Sprintf("cmd %d", act.Recent1hCommandCount)))
+			}
+			if act.Recent1hReadCount > 0 {
+				counts = append(counts, tr(zh, fmt.Sprintf("读 %d", act.Recent1hReadCount), fmt.Sprintf("read %d", act.Recent1hReadCount)))
+			}
+			line2Parts = append(line2Parts, strings.Join(counts, " · "))
+		}
+		if len(line2Parts) > 0 {
+			lines = append(lines, "  "+strings.Join(line2Parts, " · "))
+		}
+
+		if act.ChildSummary != nil && act.ChildSummary.HasModelDrift {
+			modeNm := act.ChildSummary.Mode.DisplayName(zh)
+			if zh {
+				lines = append(lines, fmt.Sprintf("  ↳ %s ×%d（模型不一致：%s）", modeNm, act.ChildSummary.ChildCount, act.ChildSummary.ChildPrimaryModelDisplayName))
+			} else {
+				lines = append(lines, fmt.Sprintf("  ↳ %s ×%d (drift: %s)", modeNm, act.ChildSummary.ChildCount, act.ChildSummary.ChildPrimaryModelDisplayName))
+			}
+		}
+
+		if act.RoutingHealth != nil && act.RoutingHealth.Status != core.AGRoutingOK {
+			isHard := act.RoutingHealth.Status == core.AGRoutingHard
+			if act.RoutingHealth.LatestAnomaly != nil {
+				sum := act.RoutingHealth.LatestAnomaly.SummaryEn
+				if zh {
+					sum = act.RoutingHealth.LatestAnomaly.SummaryZh
+				}
+				if isHard {
+					lines = append(lines, "  "+tr(zh, "路由异常：", "Routing anomaly: ")+sum)
+				} else {
+					lines = append(lines, "  "+tr(zh, "疑似漂移：", "Suspected drift: ")+sum)
+				}
+			} else if isHard {
+				lines = append(lines, "  "+tr(zh, "检测到模型路由异常", "Routing anomaly detected"))
+			} else {
+				lines = append(lines, "  "+tr(zh, "检测到疑似路由漂移", "Suspected routing drift"))
+			}
+		}
+	}
+	if len(agents) > 8 {
+		extra := len(agents) - 8
+		lines = append(lines, tr(zh, fmt.Sprintf("另有 %d 个运行中会话", extra), fmt.Sprintf("+%d more running", extra)))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func agAgentsForProcessTask(t platform.ClaudeTask, st service.ViewState) []core.AGRunningAgentInfo {
+	running := st.AG.RunningAgents
+	switch t.Name {
+	case "Antigravity":
+		return running.DesktopAgents
+	case "agy CLI":
+		if strings.TrimSpace(t.IsolatedDataRoot) == "" {
+			return running.CLIAgents
+		}
+		var matchedID string
+		for _, ext := range st.AG.ExternalSources {
+			if ext.Status == core.AGExtStatusEnabled && core.AGPathsEqual(ext.RootPath, t.IsolatedDataRoot) {
+				matchedID = ext.ID
+				break
+			}
+		}
+		if matchedID == "" {
+			return nil
+		}
+		var matched []core.AGRunningAgentInfo
+		for _, a := range running.ExternalAgents {
+			if a.SourceID == matchedID {
+				matched = append(matched, a)
+			}
+		}
+		return matched
+	default:
+		return nil
+	}
 }
 
 func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh bool) {
 	procs := st.AG.Processes
 	running := st.AG.RunningAgents
+	money := core.NewMoneyFormatWithRates(st.Prefs.Currency, st.FXRates)
 	now := time.Now()
 	expanded := m.agProcExpanded || st.Prefs.AGProcessesDisplay == core.DisplayDetailed
 	ui.Column(c).FillWidth().Margin(0, 0, 8, 0).Gap(4).Children(func() {
@@ -136,7 +361,7 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 						runLbl = fmt.Sprintf("%d 运行中", running.TotalCount())
 					}
 					badge := ui.Row(c.Key("ag-run-hdr")).Gap(4).AlignItems(ui.Center).
-						Tooltip(agRunningAgentsTooltip(running.AllAgents(), now, zh))
+						Tooltip(agRunningAgentsTooltip(running.AllAgents(), st.AG.SessionActivities, money, now, zh))
 					badge.Children(func() {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(ColorAGAccent)
 						ui.Text(c, runLbl).FontSize(10.5).FontWeight(500).TextColor(ColorAGAccent).FontFeatures("tnum").SingleLine()
@@ -155,15 +380,9 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 				for _, task := range procs {
 					t := task
 					row := ui.Row(c.Key(fmt.Sprintf("ag-proc-%d-%s", t.PID, t.Name))).FillWidth().Height(24).Padding(0, 4).Gap(7).Radius(6).AlignItems(ui.Center)
-					var rowAgents []core.AGRunningAgentInfo
-					switch t.Name {
-					case "Antigravity":
-						rowAgents = running.DesktopAgents
-					case "agy CLI":
-						rowAgents = running.CLIAgents
-					}
+					rowAgents := agAgentsForProcessTask(t, st)
 					if len(rowAgents) > 0 {
-						row.Tooltip(agRunningAgentsTooltip(rowAgents, now, zh))
+						row.Tooltip(agRunningAgentsTooltip(rowAgents, st.AG.SessionActivities, money, now, zh))
 					}
 					hov := row.Hovered()
 					if hov {
@@ -172,6 +391,9 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 					row.Children(func() {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(ColorLive)
 						ui.Text(c, t.Name).FontSize(11.5).FontWeight(500).TextColor(ColorText).SingleLine()
+						if t.IsolatedSourceLabel != "" {
+							Chip(c, t.IsolatedSourceLabel, ColorAGAccent)
+						}
 						if len(rowAgents) > 0 {
 							rl := fmt.Sprintf("%d running", len(rowAgents))
 							if zh {
@@ -255,15 +477,36 @@ func (m *PopoverModel) renderAGLimitsSection(c *ui.Context, st service.ViewState
 		needsLogin := st.AG.AuthRequired || off.AgentState == "authenticating" || (off.HasSnapshot() && len(off.Buckets) > 0 && strings.TrimSpace(off.Email) == "")
 
 		if !off.HasSnapshot() || len(off.Buckets) == 0 {
+			activeEmail := strings.TrimSpace(st.AG.ActiveEmail)
+			if activeEmail == "" {
+				activeEmail = strings.TrimSpace(off.Email)
+			}
+			mismatchEmail := strings.TrimSpace(st.AG.SnapshotMismatchEmail)
 			title := tr(zh, "等待同步官方额度", "Waiting for official limits")
 			detail := tr(zh, "点击「立即同步」从 agy CLI 获取最新额度；若尚未登录，请先点击「终端登录 agy」。",
 				"Click Sync now to fetch limits from agy CLI, or sign in first if needed.")
 			if st.AG.IsSyncing {
-				title = tr(zh, "正在后台同步官方额度…", "Syncing official limits in background…")
+				if mismatchEmail != "" && activeEmail != "" {
+					title = tr(zh, "正在同步新账号官方额度…", "Syncing new account limits…")
+					detail = tr(zh,
+						fmt.Sprintf("检测到桌面端已切换为 %s（旧缓存属于 %s），正在刷新官方额度。", activeEmail, mismatchEmail),
+						fmt.Sprintf("Desktop switched to %s (cached snapshot belonged to %s). Refreshing official limits.", activeEmail, mismatchEmail))
+				} else {
+					title = tr(zh, "正在后台同步官方额度…", "Syncing official limits in background…")
+				}
 			} else if st.AG.CLIBinaryPath == "" {
 				title = tr(zh, "未检测到 agy CLI", "agy CLI not detected")
 				detail = tr(zh, "请先安装 Antigravity CLI 或在设置中指定 agy 路径；本地日志统计可直接使用。",
 					"Install Antigravity CLI or set the agy path in Settings. Local log stats work without it.")
+			} else if mismatchEmail != "" {
+				title = tr(zh, "检测到桌面端已切换账号，需登录 agy CLI", "Account switched — agy CLI sign-in required")
+				acctDesc := tr(zh, "当前桌面端账号", "Desktop is signed in")
+				if activeEmail != "" {
+					acctDesc = tr(zh, fmt.Sprintf("桌面端当前已登录 %s", activeEmail), fmt.Sprintf("Desktop is signed in as %s", activeEmail))
+				}
+				detail = tr(zh,
+					fmt.Sprintf("%s（旧额度缓存属于 %s）。本地统计已自动切到当前账号，点击「终端登录 agy」即可同步新账号官方额度。", acctDesc, mismatchEmail),
+					fmt.Sprintf("%s (cached limits belonged to %s). Local stats already switched to the current account; click Sign in agy CLI to sync new limits.", acctDesc, mismatchEmail))
 			} else if needsLogin {
 				title = tr(zh, "需要登录 agy CLI", "agy CLI sign-in required")
 				detail = tr(zh, "在终端完成一次 agy 登录后即可关闭终端，之后自动后台同步官方额度；本地日志统计可直接使用。",
@@ -777,8 +1020,12 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 				return
 			}
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				if strings.TrimSpace(off.Email) != "" || st.AG.HasMultipleAccounts {
-					renderAGSpendScopeChip(c, m.Store, off.Email, st.Prefs.AGSpendAllAccounts, st.AG.LocalAccountFiltered, zh)
+				activeEmail := strings.TrimSpace(st.AG.ActiveEmail)
+				if activeEmail == "" {
+					activeEmail = strings.TrimSpace(off.Email)
+				}
+				if activeEmail != "" || st.AG.HasMultipleAccounts {
+					renderAGSpendScopeChip(c, m.Store, activeEmail, st.Prefs.AGSpendAllAccounts, st.AG.LocalAccountFiltered, zh)
 				}
 				if span == core.SpanMonth && period == nil {
 					btn := ui.Row(c.Key("ag-set-bday")).Cursor(ui.CursorPointer)
@@ -848,7 +1095,7 @@ func (m *PopoverModel) renderAGSpendSection(c *ui.Context, st service.ViewState,
 				wkUsed = &u
 				wkElapsed = off.PrimaryWeekly.IsResetElapsed
 			}
-			proj = core.ProjectAGWeek(summary, period, calCost, calTok, wkUsed, off.IsStale, wkElapsed)
+			proj = core.ProjectAGWeekWithCalibrationSpend(summary, period, calCost, calTok, wkUsed, off.IsStale, wkElapsed, st.AG.CalibrationWeekGeminiCostUSD)
 		}
 
 		// Big amount + projected + 14-day bars
@@ -1045,7 +1292,7 @@ func (m *PopoverModel) renderAGModelList(c *ui.Context, models []core.AGModelUsa
 		for _, line := range lines {
 			row := ui.Row(c.Key("ag-mod-"+line.Key)).FillWidth().Gap(8).AlignItems(ui.Center)
 			if line.IsOther {
-				tipLines := []string{tr(zh, "其他模型明细", "Other models")}
+				tipLines := []string{tr(zh, fmt.Sprintf("其他 %d 个模型", len(line.Models)), fmt.Sprintf("%d other models", len(line.Models)))}
 				for _, sub := range line.Models {
 					costTxt := tr(zh, "未定价", "Unpriced")
 					if sub.EstimatedCostUSD != nil {
@@ -1053,6 +1300,23 @@ func (m *PopoverModel) renderAGModelList(c *ui.Context, models []core.AGModelUsa
 					}
 					tipLines = append(tipLines, fmt.Sprintf("%s · %s · %s tokens",
 						sub.DisplayName, costTxt, core.FormatMagnitude(sub.TotalTokens(), zh)))
+					if sub.HasNonSoloSources() {
+						srcLimit := min(2, len(sub.SourceBreakdown))
+						var srcParts []string
+						for i := 0; i < srcLimit; i++ {
+							src := sub.SourceBreakdown[i]
+							pct := core.FormatPercent(src.Share, 1)
+							nm := src.Mode.DisplayName(zh)
+							if src.Mode != core.AGCollabSolo {
+								srcParts = append(srcParts, tr(zh,
+									fmt.Sprintf("%s %s（%d 子会话）", nm, pct, src.ConversationCount),
+									fmt.Sprintf("%s %s (%d sub)", nm, pct, src.ConversationCount)))
+							} else {
+								srcParts = append(srcParts, fmt.Sprintf("%s %s", nm, pct))
+							}
+						}
+						tipLines = append(tipLines, "  "+tr(zh, "来源：", "Source: ")+strings.Join(srcParts, " · "))
+					}
 				}
 				row.Tooltip(strings.Join(tipLines, "\n"))
 			} else if len(line.Models) == 1 {
@@ -1075,6 +1339,20 @@ func (m *PopoverModel) renderAGModelList(c *ui.Context, models []core.AGModelUsa
 				}
 				if mod.CacheSavingsUSD != nil && *mod.CacheSavingsUSD > 0 {
 					tipLines = append(tipLines, tr(zh, "缓存节省: ", "Cache saved: ")+money.Format(*mod.CacheSavingsUSD))
+				}
+				if mod.HasNonSoloSources() {
+					srcLimit := min(3, len(mod.SourceBreakdown))
+					for i := 0; i < srcLimit; i++ {
+						src := mod.SourceBreakdown[i]
+						pct := core.FormatPercent(src.Share, 1)
+						nm := src.Mode.DisplayName(zh)
+						lbl := nm
+						if i == 0 {
+							lbl = tr(zh, "来源 · ", "Source · ") + nm
+						}
+						cntTxt := tr(zh, fmt.Sprintf("%d 会话", src.ConversationCount), fmt.Sprintf("%d sess", src.ConversationCount))
+						tipLines = append(tipLines, fmt.Sprintf("%s: %s · %s", lbl, pct, cntTxt))
+					}
 				}
 				row.Tooltip(strings.Join(tipLines, "\n"))
 			}

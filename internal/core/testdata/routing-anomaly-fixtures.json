@@ -1,0 +1,581 @@
+{
+  "version": 1,
+  "identityCases": [
+    {
+      "input": "Gemini 4 Neon (XHigh)",
+      "family": "gemini-4-neon",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-4-neon",
+      "family": "gemini-4-neon",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-4-hydrogen-tiered-high",
+      "family": "gemini-4-hydrogen",
+      "effort": "high",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-4-hydrogen-tiered-xhigh",
+      "family": "gemini-4-hydrogen",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Gemini 4 Hydrogen (Orchestrator)",
+      "family": "gemini-4-hydrogen",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": true,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Orchestrator (Neon)",
+      "family": "gemini-4-neon",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": true,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Orchestrator (Carbon)",
+      "family": "gemini-4-carbon",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": true,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Gemini 3.8 Flash (Medium)",
+      "family": "gemini-3.8-flash",
+      "effort": "medium",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": false,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Claude Opus 5.5 (High)",
+      "family": "claude-opus-5.5",
+      "effort": "high",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "claude"
+    },
+    {
+      "input": "Claude Opus 4.6 (Thinking)",
+      "family": "claude-opus-4.6",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "claude"
+    },
+    {
+      "input": "GPT-OSS 120B (Medium)",
+      "family": "gpt-oss-120b",
+      "effort": "medium",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": false,
+      "tierGroup": "openai"
+    },
+    {
+      "input": "Please use Gemini 4 Neon today",
+      "family": "unknown",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": false,
+      "tierGroup": null
+    },
+    {
+      "input": "secret prompt with claude opus 5.5 inside",
+      "family": "unknown",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": false,
+      "tierGroup": null
+    },
+    {
+      "input": "gemini-4-neon-xhigh-extra-long-padding-123456789012345678901234567890",
+      "family": "unknown",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": false,
+      "tierGroup": null
+    }
+  ],
+  "tierCompareCases": [
+    { "from": "Gemini 4 Neon (XHigh)", "to": "Gemini 4 Carbon (High)", "expected": 1 },
+    { "from": "Gemini 4 Neon (XHigh)", "to": "Gemini 4 Neon (Medium)", "expected": 1 },
+    { "from": "Gemini 4 Neon (High)", "to": "Gemini 4 Neon (XHigh)", "expected": -1 },
+    { "from": "Gemini 4 Neon (XHigh)", "to": "gemini-4-neon", "expected": 0 },
+    { "from": "Gemini 4 Hydrogen (High)", "to": "Gemini 3.8 Flash", "expected": 1 },
+    { "from": "Claude Opus 5.5 (High)", "to": "Gemini 4 Neon (XHigh)", "expected": 0 },
+    { "from": "Claude Opus 5.5 (High)", "to": "Claude Sonnet 4.6 (Thinking)", "expected": 1 }
+  ],
+  "fieldMismatchCases": [
+    {
+      "name": "alias enums 1525 and 1530 both resolve to Hydrogen High -> no conflict",
+      "nominalModel": "Gemini 4 Hydrogen (High)",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1525,
+      "usageModelEnum": 1530,
+      "rawModelId": "gemini-4-hydrogen-tiered-high",
+      "displayModelName": "Gemini 4 Hydrogen (High)",
+      "expectConflict": false
+    },
+    {
+      "name": "rawModelId without effort vs displayModelName with effort -> no conflict",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1535,
+      "usageModelEnum": 1535,
+      "rawModelId": "gemini-4-neon",
+      "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": false
+    },
+    {
+      "name": "chatEnum Neon XHigh vs usageEnum Neon Medium -> hard conflict",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1535,
+      "usageModelEnum": 1533,
+      "rawModelId": "gemini-4-neon",
+      "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": true
+    },
+    {
+      "name": "rawModelId Hydrogen vs displayModelName Neon XHigh -> hard conflict",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1535,
+      "usageModelEnum": 1535,
+      "rawModelId": "gemini-4-hydrogen-tiered-high",
+      "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": true
+    },
+    {
+      "name": "ambiguous pairing ignores transcript-vs-db cross mismatch",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "ambiguous",
+      "chatModelEnum": 1530,
+      "usageModelEnum": 1530,
+      "rawModelId": "gemini-4-hydrogen-tiered-high",
+      "displayModelName": "Gemini 4 Hydrogen (High)",
+      "expectConflict": false
+    },
+    {
+      "name": "exact_unique pairing catches transcript Neon vs DB Hydrogen",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1530,
+      "usageModelEnum": 1530,
+      "rawModelId": "gemini-4-hydrogen-tiered-high",
+      "displayModelName": "Gemini 4 Hydrogen (High)",
+      "expectConflict": true
+    },
+    {
+      "name": "untrusted prose sentence in displayModelName is rejected safely without false conflict",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1535,
+      "usageModelEnum": 1535,
+      "rawModelId": "gemini-4-neon",
+      "displayModelName": "Please use Gemini 4 Hydrogen today",
+      "expectConflict": false
+    },
+    {
+      "name": "Orchestrator wrapper does not conflict with concrete execution enum",
+      "nominalModel": "Orchestrator (Neon)",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1537,
+      "usageModelEnum": 1537,
+      "executionModelEnum": 1530,
+      "rawModelId": "gemini-4-hydrogen-tiered-high",
+      "displayModelName": "Gemini 4 Hydrogen (Orchestrator)",
+      "expectConflict": false
+    },
+    {
+      "name": "higher-tier parent executionModelEnum on subagent turn does not false-alarm",
+      "nominalModel": "gemini-4-carbon-high",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1427,
+      "usageModelEnum": 1427,
+      "executionModelEnum": 1532,
+      "rawModelId": "gemini-4-carbon",
+      "displayModelName": "Gemini 4 Carbon (High)",
+      "expectConflict": false
+    },
+    {
+      "name": "lower-tier executionModelEnum on concrete non-Orchestrator turn triggers conflict",
+      "nominalModel": "gemini-4-neon-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1535,
+      "usageModelEnum": 1535,
+      "executionModelEnum": 1532,
+      "rawModelId": "gemini-4-neon",
+      "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": true
+    }
+  ],
+  "sessionCases": [
+    {
+      "name": "thinking_dropped triggers on single reasoning turn with output >= 200 and explicit_zero",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 240, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["thinking_dropped"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "thinking_dropped triggers on 2 consecutive turns with output >= 100 and explicit_zero",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 120, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 3100, "cache": 32000, "output": 140, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["thinking_dropped"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "single turn with output 150 and explicit_zero does not false-alarm",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 150, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "missing DB (thinkingState=unknown) never triggers thinking_dropped even at output 500",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 500, "thinkingState": "unknown", "matchConfidence": "unmatched" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "non-reasoning Flash model with explicit_zero never triggers thinking_dropped",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-3.8-flash", "input": 3000, "cache": 30000, "output": 500, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "transient_downgrade_dip triggers hard alert when 1-2 lower-tier turns are bracketed by original tier",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-hydrogen-tiered-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-hydrogen-tiered-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-xhigh", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["transient_downgrade_dip"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "sustained manual switch >= 3 turns stays neutral model_switch without hard alarm",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-carbon-high", "input": 2100, "cache": 38000, "output": 250, "thinking": 100, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 120, "model": "gemini-4-neon-xhigh", "input": 41000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "unreturned lower-tier switch at end of session stays neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-hydrogen-tiered-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 1
+    },
+    {
+      "name": "short upgrade dip stays neutral model_switch, never downgrade hard alarm",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-hydrogen-tiered-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 35000, "cache": 0, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-hydrogen-tiered-high", "input": 36000, "cache": 0, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "telemetry_drift triggers suspected with cache cliff corroboration when >= 20 baseline turns exist",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 300, "thinking": 150, "ttftMs": 5000, "streamingMs": 1500, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 51000, "cache": 0, "output": 360, "thinking": 25, "ttftMs": 1500, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 1600, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 1550, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "suspected",
+      "expectKinds": ["telemetry_drift"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 1,
+      "expectSwitchCount": 0,
+      "expectWithCacheCliff": true
+    },
+    {
+      "name": "cold-start baseline (< 20 turns) suppresses telemetry_drift",
+      "baselineCount": 15,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 1500, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 1600, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 1550, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "gap > 30 minutes breaks contiguous telemetry_drift chain",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 1500, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 1600, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 2700, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 1550, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "isolated short-gap cache cliff with normal thinking/speed never triggers telemetry_drift",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 300, "thinking": 150, "ttftMs": 5000, "streamingMs": 1500, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 20, "model": "gemini-4-neon-xhigh", "input": 51000, "cache": 0, "output": 300, "thinking": 150, "ttftMs": 5100, "streamingMs": 1500, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 40, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 300, "thinking": 150, "ttftMs": 4900, "streamingMs": 1500, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "future baseline samples after candidate window are excluded (no future leakage)",
+      "baselineCount": 25,
+      "baselineInFuture": true,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 1500, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 1600, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 1550, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "Claude 3P model without separate f9 thinking tokens never triggers thinking_dropped",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "claude-opus-5-5-high", "input": 3000, "cache": 30000, "output": 800, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "claude-opus-5-5-high", "input": 3100, "cache": 32000, "output": 1200, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "2 large code-gen turns plus 1 normal turn do not false-alarm telemetry_drift",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 8500, "thinking": 140, "ttftMs": 8600, "streamingMs": 20000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 56000, "output": 9000, "thinking": 44, "ttftMs": 12000, "streamingMs": 15000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 65000, "output": 160, "thinking": 89, "ttftMs": 6900, "streamingMs": 380, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "ambiguous pairing suppresses thinking_dropped to prevent cross-model misattribution",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 320, "thinkingState": "explicit_zero", "matchConfidence": "ambiguous" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "2-turn thinking_dropped spaced 20 minutes apart anchors at turn 2 confirmation timestamp",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 150, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" },
+        { "offsetSec": 1200, "model": "gemini-4-neon-xhigh", "input": 3100, "cache": 32000, "output": 150, "thinkingState": "explicit_zero", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["thinking_dropped"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0,
+      "expectAnchorOffsetSec": 1200
+    },
+    {
+      "name": "multi-day A -> B -> A return exceeding 30m gap stays neutral model_switch instead of hard dip",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 86400, "model": "gemini-4-hydrogen-tiered-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 172800, "model": "gemini-4-neon-xhigh", "input": 36000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "Plan Mode 2-turn switch bracketed by enter_plan_mode and exit_plan_mode stays neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasEnterPlanMode": true },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasExitPlanMode": true },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "dual USER_INPUT manual 2-turn switch stays neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "mid-tool-loop silent 2-turn carbon dip with no USER_INPUT or Plan Mode still triggers transient_downgrade_dip",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-carbon-high", "input": 2000, "cache": 36000, "output": 260, "thinking": 110, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 90, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["transient_downgrade_dip"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "single-sided USER_INPUT entry with silent return still triggers transient_downgrade_dip",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByUserInput": true },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "hard",
+      "expectKinds": ["transient_downgrade_dip"],
+      "expectHardCount": 1,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "tool-only enter_plan_mode and exit_plan_mode boundaries keep 1-turn dip neutral model_switch",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByEnterPlanMode": true },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique", "precededByExitPlanMode": true }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    },
+    {
+      "name": "Plan Mode exit remains detected when a trailing same-model checkpoint follows exit_plan_mode",
+      "baselineCount": 0,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-high", "input": 3000, "cache": 30000, "output": 300, "thinking": 150, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasEnterPlanMode": true },
+        { "offsetSec": 10, "model": "gemini-4-neon-high", "input": 500, "cache": 30500, "output": 50, "thinkingState": "unknown", "matchConfidence": "unmatched" },
+        { "offsetSec": 30, "model": "gemini-4-carbon-high", "input": 35000, "cache": 0, "output": 280, "thinking": 120, "thinkingState": "positive", "matchConfidence": "exact_unique", "hasExitPlanMode": true },
+        { "offsetSec": 45, "model": "gemini-4-carbon-high", "input": 400, "cache": 35000, "output": 40, "thinkingState": "unknown", "matchConfidence": "unmatched" },
+        { "offsetSec": 60, "model": "gemini-4-neon-high", "input": 39000, "cache": 0, "output": 320, "thinking": 160, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": ["model_switch", "model_switch"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 2
+    }
+  ]
+}

@@ -77,12 +77,15 @@ type Preferences struct {
 	AGCollapsedLimits    bool        `json:"agCollapsedLimits"`
 	AGCollapsedSpeed     bool        `json:"agCollapsedSpeed"`
 	AGCollapsedSpend     bool        `json:"agCollapsedSpend"`
-	AGAlertEnabled         bool        `json:"agAlertEnabled"`
-	AGBillingReminders     bool        `json:"agBillingReminders"`
-	AGLogoAnimation        bool        `json:"agLogoAnimation"`
-	AGSpendAllAccounts     bool        `json:"agSpendAllAccounts,omitempty"`
-	AGSavedFullWeekCostUSD float64   `json:"agSavedFullWeekCostUsd,omitempty"`
-	AGSavedFullWeekTokens  int64     `json:"agSavedFullWeekTokens,omitempty"`
+	AGAlertEnabled              bool      `json:"agAlertEnabled"`
+	AGBillingReminders          bool      `json:"agBillingReminders"`
+	AGLogoAnimation             bool      `json:"agLogoAnimation"`
+	AGSpendAllAccounts          bool      `json:"agSpendAllAccounts,omitempty"`
+	AGSavedFullWeekCostUSD      float64   `json:"agSavedFullWeekCostUsd,omitempty"`
+	AGSavedFullWeekTokens       int64     `json:"agSavedFullWeekTokens,omitempty"`
+	AGPluginShowCollapsedPeak   *bool     `json:"agPluginShowCollapsedPeakCost,omitempty"`
+	AGRoutingAlertsEnabled      *bool     `json:"agRoutingAlertsEnabled,omitempty"`
+	AGRoutingAlertsEnabledAt    float64   `json:"agRoutingAlertsEnabledAt,omitempty"`
 
 	// Menubar / Tray & Floating Pill tab
 	IconStyle          IconStyle `json:"iconStyle"`
@@ -176,6 +179,14 @@ func (p Preferences) IsChinese() bool {
 		return false
 	}
 	return true
+}
+
+func (p Preferences) AGShowCollapsedPeakCost() bool {
+	return p.AGPluginShowCollapsedPeak == nil || *p.AGPluginShowCollapsedPeak
+}
+
+func (p Preferences) AGEnableRoutingAlerts() bool {
+	return p.AGRoutingAlertsEnabled == nil || *p.AGRoutingAlertsEnabled
 }
 
 func LoadPreferences(path string) Preferences {

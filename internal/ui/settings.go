@@ -3,6 +3,7 @@ package appui
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,18 +27,19 @@ const (
 )
 
 type SettingsActions struct {
-	ChooseClaudeDir    func()
-	ChooseDir          func()
-	ChooseAGBrainDir   func()
-	ChooseAgyBinary    func()
-	ToggleFloatingPill func(show bool)
-	SetPillAlwaysOnTop func(on bool)
-	SyncPillSize       func()
-	SyncTray           func()
-	OnProviderChanged  func()
-	GetOpenAtLogin     func() bool
-	SetOpenAtLogin     func(bool) error
-	OpenURL            func(url string)
+	ChooseClaudeDir     func()
+	ChooseDir           func()
+	ChooseAGBrainDir    func()
+	ChooseAGExternalDir func()
+	ChooseAgyBinary     func()
+	ToggleFloatingPill  func(show bool)
+	SetPillAlwaysOnTop  func(on bool)
+	SyncPillSize        func()
+	SyncTray            func()
+	OnProviderChanged   func()
+	GetOpenAtLogin      func() bool
+	SetOpenAtLogin      func(bool) error
+	OpenURL             func(url string)
 }
 
 type SettingsModel struct {
@@ -63,6 +65,11 @@ type SettingsModel struct {
 	agCLISynced            bool
 	openAtLogin            bool
 	loginSynced            bool
+
+	extEditID        string
+	extEditLabel     string
+	manualCandLabels map[string]*string
+	manualCandCal    map[string]bool
 }
 
 func NewSettingsModel(store *service.Store, actions SettingsActions) *SettingsModel {
@@ -1332,7 +1339,369 @@ func (m *SettingsModel) renderDataTab(c *ui.Context, st service.ViewState, zh bo
 
 	Hairline(c)
 
+	m.renderAGDataSourcesSection(c, st, zh)
+
+	Hairline(c)
+
 	settingsRow(c, tr(zh, "Antigravity 官方快照", "Antigravity snapshot file"), st.AG.SnapshotPath, nil)
+}
+
+func (m *SettingsModel) renderAGDataSourcesSection(c *ui.Context, st service.ViewState, zh bool) {
+	if m.manualCandLabels == nil {
+		m.manualCandLabels = map[string]*string{}
+	}
+	if m.manualCandCal == nil {
+		m.manualCandCal = map[string]bool{}
+	}
+	homeDir := platform.HomeDir()
+
+	// 1. Header row with Scan tools + Add folder buttons
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.Text(c, tr(zh, "数据来源", "Data sources")).FontSize(12.5).FontWeight(500).TextColor(ColorText).SingleLine()
+		ui.Spacer(c)
+
+		scanBusy := st.AG.IsScanningExternalSources
+		scanBtn := ui.Row(c.Key("btn-ag-scan-ext")).Height(26).Padding(0, 10).Radius(7).Gap(5).Center().
+			Background(ColorPillSel)
+		if !scanBusy {
+			scanBtn.Cursor(ui.CursorPointer)
+			if scanBtn.Clicked() {
+				m.Store.ScanAGExternalSourcesNow()
+			}
+		} else {
+			scanBtn.Opacity(0.55)
+		}
+		scanBtn.Children(func() {
+			ui.Icon(c, IconSearch).FontSize(11).TextColor(ColorText)
+			lbl := tr(zh, "扫描外部工具", "Scan tools")
+			if scanBusy {
+				lbl = tr(zh, "扫描中…", "Scanning…")
+			}
+			ui.Text(c, lbl).FontSize(11.5).FontWeight(500).TextColor(ColorText).SingleLine()
+		})
+
+		if m.Actions.ChooseAGExternalDir != nil {
+			inspBusy := st.AG.IsInspectingManualDir
+			addBtn := ui.Row(c.Key("btn-ag-add-ext")).Height(26).Padding(0, 10).Radius(7).Gap(5).Center().
+				Background(ColorPillBg).
+				Tooltip(tr(zh, "选择文件夹时默认显示隐藏目录（如 ~/.t3）", "Hidden folders such as ~/.t3 are visible in the picker"))
+			if !inspBusy {
+				addBtn.Cursor(ui.CursorPointer)
+				if addBtn.Clicked() {
+					m.Actions.ChooseAGExternalDir()
+				}
+			} else {
+				addBtn.Opacity(0.55)
+			}
+			addBtn.Children(func() {
+				ui.Icon(c, IconFolder).FontSize(11).TextColor(ColorText)
+				ui.Text(c, tr(zh, "添加目录…", "Add folder…")).FontSize(11.5).TextColor(ColorText).SingleLine()
+			})
+		}
+	})
+
+	ui.Text(c, tr(zh,
+		"默认统计 Antigravity 桌面端与默认 CLI；发现 T3 Code 等隔离目录时自动静默加入，可在此单独关闭或移除。",
+		"Tracks Antigravity Desktop and default CLI; newly detected folders such as T3 Code are added automatically and can be excluded here.")).
+		FontSize(11.5).TextColor(ColorTertiary)
+
+	if strings.TrimSpace(st.AG.ExternalScanFeedback) != "" {
+		fbCol := ColorSecondary
+		if st.AG.ExternalScanFeedbackIsError {
+			fbCol = ColorCritical
+		}
+		ui.Text(c, st.AG.ExternalScanFeedback).FontSize(11).TextColor(fbCol)
+	}
+
+	// 2. Conditional Folder Precheck Wizard Card
+	if st.AG.IsInspectingManualDir || st.AG.ManualInspection != nil {
+		m.renderAGManualInspectionCard(c, st, homeDir, zh)
+	}
+
+	// 3. Unified Data Sources List Card
+	ui.Column(c.Key("ag-sources-card")).FillWidth().Radius(10).Border(1, ColorSurfaceBorder).
+		Background(ColorPillBg).Children(func() {
+		renderBuiltin := func(key, title, path string) {
+			ui.Row(c.Key(key)).FillWidth().Padding(10, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(ColorText).SingleLine()
+					ui.Text(c, core.FormatAGShortPath(path, homeDir)).FontSize(10.5).TextColor(ColorTertiary).SingleLine()
+				})
+				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(ColorAGSafeGreen)
+					ui.Text(c, tr(zh, "默认开启", "Always on")).FontSize(11).TextColor(ColorSecondary).SingleLine()
+				})
+			})
+		}
+
+		renderBuiltin("ag-src-desktop", tr(zh, "Antigravity 桌面端", "Antigravity Desktop"),
+			filepath.Dir(platform.DefaultAGBrainDir()))
+		Hairline(c)
+		renderBuiltin("ag-src-cli", tr(zh, "agy 默认 CLI", "Default agy CLI"),
+			platform.AGCLIConfigDir(st.Prefs.AGCLIConfigDir))
+
+		for _, entry := range st.AG.ExternalSources {
+			e := entry
+			Hairline(c)
+			enabled := e.Status == core.AGExtStatusEnabled
+			isEditing := m.extEditID == e.ID
+
+			ui.Column(c.Key("ag-ext-"+e.ID)).FillWidth().Padding(10, 12).Gap(5).Children(func() {
+				// Line 1: Label + badge + rename / inline editor + switch + remove
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					if isEditing {
+						ui.TextInput(c.Key("in-ext-lbl-"+e.ID), &m.extEditLabel).Width(170).FontSize(12)
+						saveBtn := ui.Row(c.Key("btn-ext-save-"+e.ID)).Height(22).Padding(0, 8).Radius(6).Center().
+							Background(ColorAGAccent).Cursor(ui.CursorPointer)
+						if saveBtn.Clicked() {
+							m.Store.RenameAGExternalSource(e.ID, m.extEditLabel)
+							m.extEditID = ""
+						}
+						saveBtn.Children(func() {
+							ui.Text(c, tr(zh, "保存", "Save")).FontSize(11).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+						})
+						canBtn := ui.Row(c.Key("btn-ext-can-"+e.ID)).Height(22).Padding(0, 8).Radius(6).Center().
+							Background(ColorPillSel).Cursor(ui.CursorPointer)
+						if canBtn.Clicked() {
+							m.extEditID = ""
+						}
+						canBtn.Children(func() {
+							ui.Text(c, tr(zh, "取消", "Cancel")).FontSize(11).TextColor(ColorSecondary).SingleLine()
+						})
+					} else {
+						lblCol := ColorText
+						if !enabled {
+							lblCol = ColorTertiary
+						}
+						ui.Text(c, e.Label).FontSize(12.5).FontWeight(500).TextColor(lblCol).SingleLine()
+						origLbl := tr(zh, "手动添加", "Manual")
+						if e.Origin == core.AGExtOriginDiscovered {
+							origLbl = tr(zh, "自动发现", "Auto")
+						}
+						Chip(c, origLbl, ColorSecondary)
+
+						edBtn := ui.Row(c.Key("btn-ext-ed-"+e.ID)).Size(20, 20).Radius(5).Center().
+							Cursor(ui.CursorPointer).Tooltip(tr(zh, "重命名来源标签", "Rename source label"))
+						if edBtn.Hovered() {
+							edBtn.Background(ColorHover)
+						}
+						if edBtn.Clicked() {
+							m.extEditID = e.ID
+							m.extEditLabel = e.Label
+						}
+						edBtn.Children(func() {
+							ui.Icon(c, IconEdit).FontSize(11).TextColor(ColorTertiary)
+						})
+					}
+
+					ui.Spacer(c)
+
+					AccentSwitch(c, "sw-ext-"+e.ID, enabled, ColorAGAccent, func(on bool) {
+						m.Store.SetAGExternalSourceEnabled(e.ID, on)
+					})
+
+					rmBtn := ui.Row(c.Key("btn-ext-rm-"+e.ID)).Size(22, 22).Radius(6).Center().
+						Cursor(ui.CursorPointer).Tooltip(tr(zh, "移除此来源", "Remove source"))
+					if rmBtn.Hovered() {
+						rmBtn.Background(ColorCritical.Alpha(0.16))
+					}
+					if rmBtn.Clicked() {
+						if m.extEditID == e.ID {
+							m.extEditID = ""
+						}
+						m.Store.RemoveAGExternalSource(e.ID)
+					}
+					rmBtn.Children(func() {
+						ui.Icon(c, IconTrash).FontSize(12).TextColor(ColorSecondary)
+					})
+				})
+
+				// Line 2: Path + optional calibration toggle pill (only when enabled)
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, core.FormatAGShortPath(e.RootPath, homeDir)).
+						FontSize(10.5).TextColor(ColorTertiary).SingleLine().Grow(1)
+
+					if enabled {
+						calBg := ColorHover
+						calFg := ColorTertiary
+						calLbl := tr(zh, "不计入周校准", "Exclude calibration")
+						if e.IncludeInQuotaCalibration {
+							calBg = ColorAGAccent.Alpha(0.16)
+							calFg = ColorAGAccent
+							calLbl = tr(zh, "已计入周校准", "In calibration")
+						}
+						calBtn := ui.Row(c.Key("btn-ext-cal-"+e.ID)).Height(18).Padding(0, 7).Radius(9).Gap(4).Center().
+							Background(calBg).Cursor(ui.CursorPointer).
+							Tooltip(tr(zh, "与当前桌面端/CLI 为同一 Google 账号时开启，以纳入本周限额校准计算",
+								"Enable only if this directory shares the same Google account as your primary quota"))
+						if calBtn.Clicked() {
+							m.Store.SetAGExternalSourceCalibration(e.ID, !e.IncludeInQuotaCalibration)
+						}
+						calBtn.Children(func() {
+							if e.IncludeInQuotaCalibration {
+								ui.Icon(c, IconCheck).FontSize(9.5).TextColor(calFg)
+							} else {
+								ui.Box(c).Size(6, 6).Radius(3).Border(1, ColorTertiary)
+							}
+							ui.Text(c, calLbl).FontSize(10).FontWeight(500).TextColor(calFg).SingleLine()
+						})
+					}
+				})
+			})
+		}
+	})
+
+	ui.Text(c, tr(zh,
+		"关闭或移除后会立即从统计与会话中剔除（底层账本保留，重新加入可恢复）。",
+		"Disabling or removing immediately excludes a source from stats and sessions while keeping its ledger backup.")).
+		FontSize(10.5).TextColor(ColorTertiary)
+}
+
+func (m *SettingsModel) renderAGManualInspectionCard(c *ui.Context, st service.ViewState, homeDir string, zh bool) {
+	ui.Column(c.Key("ag-manual-wizard")).FillWidth().Padding(12).Gap(8).Radius(10).
+		Background(ColorHover).Border(1, ColorDivider).Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, tr(zh, "目录预检", "Folder check")).FontSize(12).FontWeight(600).TextColor(ColorText).SingleLine()
+			if st.AG.ManualPickedPath != "" {
+				ui.Text(c, core.FormatAGShortPath(st.AG.ManualPickedPath, homeDir)).
+					FontSize(10.5).TextColor(ColorTertiary).SingleLine().Grow(1)
+			} else {
+				ui.Spacer(c)
+			}
+			cls := ui.Row(c.Key("btn-wiz-close")).Size(20, 20).Radius(5).Center().Cursor(ui.CursorPointer)
+			if cls.Hovered() {
+				cls.Background(ColorPillSel)
+			}
+			if cls.Clicked() {
+				m.Store.ClearAGManualInspection()
+			}
+			cls.Children(func() {
+				ui.Icon(c, IconClose).FontSize(11).TextColor(ColorSecondary)
+			})
+		})
+
+		if st.AG.IsInspectingManualDir {
+			ui.Text(c, tr(zh, "正在识别 Antigravity 数据结构…", "Inspecting Antigravity layout…")).
+				FontSize(11).TextColor(ColorSecondary)
+			return
+		}
+		res := st.AG.ManualInspection
+		if res == nil {
+			return
+		}
+
+		renderCandList := func(emptyWarn bool) {
+			dotCol := ColorAGSafeGreen
+			hdr := tr(zh, fmt.Sprintf("识别到 %d 个包含对话记录的数据目录", len(res.Candidates)),
+				fmt.Sprintf("Found %d data folder(s) with transcripts", len(res.Candidates)))
+			if res.HitLimit {
+				hdr += tr(zh, "（更深层未展开）", " (deepest skipped)")
+			}
+			if emptyWarn {
+				dotCol = ColorWarning
+				hdr = tr(zh, "目录结构有效，暂无历史对话；加入后新增对话将自动统计",
+					"Valid Antigravity layout with no transcripts yet; future chats will be tracked automatically")
+			}
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(dotCol)
+				ui.Text(c, hdr).FontSize(11).TextColor(ColorSecondary)
+			})
+
+			for _, cand := range res.Candidates {
+				cd := cand
+				if m.manualCandLabels[cd.RootPath] == nil {
+					v := cd.Label
+					m.manualCandLabels[cd.RootPath] = &v
+				}
+				lblPtr := m.manualCandLabels[cd.RootPath]
+				calOn := m.manualCandCal[cd.RootPath]
+
+				Hairline(c)
+				ui.Column(c.Key("wiz-cand-"+cd.RootPath)).FillWidth().Gap(6).Children(func() {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c.Key("in-wiz-"+cd.RootPath), lblPtr).Grow(1).Placeholder(tr(zh, "来源名称", "Source label")).FontSize(12)
+						if cd.TranscriptCount > 0 {
+							Chip(c, tr(zh, fmt.Sprintf("已有 %d 条对话", cd.TranscriptCount), fmt.Sprintf("%d chats", cd.TranscriptCount)), ColorAGSafeGreen)
+						} else {
+							Chip(c, tr(zh, "暂无对话", "Empty"), ColorWarning)
+						}
+						btnLbl := tr(zh, "确认加入", "Add source")
+						if emptyWarn {
+							btnLbl = tr(zh, "仍然加入", "Add anyway")
+						}
+						addBtn := ui.Row(c.Key("btn-wiz-add-"+cd.RootPath)).Height(24).Padding(0, 10).Radius(6).Center().
+							Background(ColorAGAccent).Cursor(ui.CursorPointer)
+						if addBtn.Clicked() {
+							m.Store.AddAGManualExternalSource(cd.RootPath, *lblPtr, calOn)
+						}
+						addBtn.Children(func() {
+							ui.Text(c, btnLbl).FontSize(11).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+						})
+					})
+
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, core.FormatAGShortPath(cd.RootPath, homeDir)).FontSize(10.5).TextColor(ColorTertiary).SingleLine().Grow(1)
+						calBg := ColorPillBg
+						calFg := ColorTertiary
+						calTxt := tr(zh, "不计入周校准", "Exclude calibration")
+						if calOn {
+							calBg = ColorAGAccent.Alpha(0.16)
+							calFg = ColorAGAccent
+							calTxt = tr(zh, "已计入周校准", "In calibration")
+						}
+						calTog := ui.Row(c.Key("btn-wiz-cal-"+cd.RootPath)).Height(18).Padding(0, 7).Radius(9).Gap(4).Center().
+							Background(calBg).Cursor(ui.CursorPointer)
+						if calTog.Clicked() {
+							m.manualCandCal[cd.RootPath] = !calOn
+						}
+						calTog.Children(func() {
+							ui.Text(c, calTxt).FontSize(10).FontWeight(500).TextColor(calFg).SingleLine()
+						})
+					})
+				})
+			}
+		}
+
+		switch res.Kind {
+		case core.AGInspectFoundWithData:
+			renderCandList(false)
+		case core.AGInspectFoundEmptyStructure:
+			renderCandList(true)
+		case core.AGInspectScanLimitReached:
+			ui.Text(c, tr(zh,
+				fmt.Sprintf("已在最多 %d 层内检查 %d 个目录未找到目标，建议选更靠近工具的子目录（如 antigravity-acp）。", res.MaxDepth, res.VisitedCount),
+				fmt.Sprintf("Checked %d folders within depth %d without match. Choose a more specific subfolder.", res.VisitedCount, res.MaxDepth))).
+				FontSize(11).TextColor(ColorWarning)
+			if m.Actions.ChooseAGExternalDir != nil {
+				repick := ui.Row(c.Key("btn-wiz-repick")).Height(24).Padding(0, 10).Radius(6).Center().Background(ColorPillSel).Cursor(ui.CursorPointer)
+				if repick.Clicked() {
+					m.Actions.ChooseAGExternalDir()
+				}
+				repick.Children(func() {
+					ui.Text(c, tr(zh, "重新选择目录…", "Choose another folder…")).FontSize(11).TextColor(ColorText).SingleLine()
+				})
+			}
+		case core.AGInspectNotDataDirectory:
+			ui.Text(c, tr(zh,
+				"未识别到 Antigravity 数据目录（需含 brain 与对话记录/数据库）。不确定位置时，可先在外部工具跑一次对话后点「扫描外部工具」。",
+				"Not an Antigravity data folder. Run one chat in the tool and click Scan tools above.")).
+				FontSize(11).TextColor(ColorSecondary)
+			if m.Actions.ChooseAGExternalDir != nil {
+				repick := ui.Row(c.Key("btn-wiz-repick2")).Height(24).Padding(0, 10).Radius(6).Center().Background(ColorPillSel).Cursor(ui.CursorPointer)
+				if repick.Clicked() {
+					m.Actions.ChooseAGExternalDir()
+				}
+				repick.Children(func() {
+					ui.Text(c, tr(zh, "重新选择目录…", "Choose another folder…")).FontSize(11).TextColor(ColorText).SingleLine()
+				})
+			}
+		case core.AGInspectSymlinkRejected:
+			ui.Text(c, tr(zh,
+				"安全限制：不允许添加包含符号链接的目录路径。",
+				"Security check: paths containing symbolic links cannot be added.")).
+				FontSize(11).TextColor(ColorCritical)
+		}
+	})
 }
 
 func (m *SettingsModel) renderGeneralTab(c *ui.Context, st service.ViewState, zh bool) {
@@ -1366,6 +1735,22 @@ func (m *SettingsModel) renderGeneralTab(c *ui.Context, st service.ViewState, zh
 				} else {
 					m.openAtLogin = on
 				}
+			})
+		})
+
+	Hairline(c)
+
+	settingsRow(c, tr(zh, "模型路由异常提醒", "Routing anomaly alerts"),
+		tr(zh, "检测到模型路由冲突、思考归零或短时回落时发送通知（疑似漂移仅在界面提示）",
+			"Notify on confirmed model mismatch, zero thinking, or transient dip (suspected drift stays in UI)."), func() {
+			AccentSwitch(c, "sw-ag-routing-alert", st.Prefs.AGEnableRoutingAlerts(), ColorAGAccent, func(on bool) {
+				m.Store.UpdatePrefs(func(p *core.Preferences) {
+					v := on
+					p.AGRoutingAlertsEnabled = &v
+					if on {
+						p.AGRoutingAlertsEnabledAt = float64(time.Now().Unix())
+					}
+				})
 			})
 		})
 
@@ -1623,6 +2008,21 @@ func (m *SettingsModel) renderAGPluginSection(c *ui.Context, st service.ViewStat
 			"来自 cassianpan/antigravity-usage-monitor 的官方跨平台插件（需 Node.js 20+）：直接嵌入 Antigravity IDE 侧边栏查看当前会话三项拆解与全屏双栏看板。",
 			"Official cross-platform plugin from cassianpan/antigravity-usage-monitor (requires Node.js 20+) adding live session breakdown & dashboard inside Antigravity IDE.")).
 			FontSize(11).TextColor(ColorTertiary)
+
+		Hairline(c)
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
+				ui.Text(c, tr(zh, "折叠时显示最贵单次金额", "Show peak request cost when collapsed")).
+					FontSize(12).FontWeight(500).TextColor(ColorText)
+				ui.Text(c, tr(zh, "在插件单次请求明细折叠条上显示当前会话最贵一次请求的费用",
+					"Display the single most expensive request cost on the collapsed requests bar.")).
+					FontSize(10.5).TextColor(ColorTertiary)
+			})
+			AccentSwitch(c, "sw-ag-pl-peak", st.Prefs.AGShowCollapsedPeakCost(), ColorAGAccent, func(on bool) {
+				m.Store.SetAGPluginCollapsedPeakCost(on)
+			})
+		})
 
 		statusLine := ""
 		statusCol := ColorSecondary

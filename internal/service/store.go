@@ -133,6 +133,7 @@ type persistedState struct {
 	CachedRelease    *core.ReleaseInfo                     `json:"cachedRelease,omitempty"`
 	AGTimeline       core.AGAccountTimeline                `json:"agTimeline,omitempty"`
 	AGAccounts       map[string]core.AGAccountPersistedState `json:"agAccounts,omitempty"`
+	AGRoutingSentAt  map[string]float64                    `json:"agRoutingSentAt,omitempty"`
 }
 
 type Store struct {
@@ -197,10 +198,16 @@ type Store struct {
 	agIndex                   *core.AGTranscriptIndex
 	agIndexDir                string
 	agLedger                  *core.AGUsageLedger
+	agTopologyStore           *core.AGTopologyStore
+	agExternalSources         *core.AGExternalSourceStore
+	agAttributionStore        *core.AGSourceAttributionStore
 	agQuotaEstimator          *core.AGQuotaEstimator
 	agRunningDetector         *core.AGRunningAgentDetector
 	agSyncer                  *AGSilentSyncer
 	agLocal                   core.AGLocalUsageReport
+	agSessionActivities       map[string]core.AGSessionActivitySnapshot
+	agCalWeekGeminiCostUSD    float64
+	agHasCalWeekGeminiCost    bool
 	agOfficial                core.AGOfficialQuotaReport
 	agExecution               core.AGExecutionState
 	agBridge                  core.AGBridgeStatus
@@ -219,6 +226,13 @@ type Store struct {
 	agElapsedResetFastSuspended bool
 	agLastPlanTierByEmail       map[string]string
 	agLastAlertKey              string
+	agLastProcDiscoveryAt       time.Time
+	agIsScanningExt             bool
+	agExtScanFeedback           string
+	agExtScanFeedbackErr        bool
+	agIsInspectingManual        bool
+	agManualPickedPath          string
+	agManualInspection          *core.AGDirectoryInspectionResult
 	agWatchCancel             context.CancelFunc
 	agActiveEmail             string
 	agLocalFiltered           bool
@@ -226,6 +240,8 @@ type Store struct {
 	agCredScopeInit           bool
 	agCredSwitchAt            time.Time
 	agCredScopePathOverride   string
+	agAppStoragePathOverride  string
+	agSnapshotMismatchEmail   string
 	agConsecutiveAuthRequired int
 	agTransientRetryAttempt   int
 	agWakeGraceUntil          time.Time
@@ -257,6 +273,7 @@ type Store struct {
 	agPluginMessage          string
 	agPluginAPIURL           string
 	agPluginDirOverride      string
+	agPluginReloadHook       func(agyPath, pluginName string, wasInstalled bool) core.AGPluginReloadResult
 }
 
 func NewStore(onChange func()) *Store {
@@ -465,12 +482,17 @@ func (s *Store) Stop() {
 		s.agRetryTimer = nil
 	}
 	agIdx := s.agIndex
+	agTopo := s.agTopologyStore
 	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
+	now := time.Now()
 	if agIdx != nil {
-		agIdx.FlushLedger()
+		agIdx.CloseAndFlush(now)
+	}
+	if agTopo != nil {
+		agTopo.CloseAndFlush(now)
 	}
 	s.mu.Lock()
 	if s.index != nil && s.index.Dirty {
@@ -1940,7 +1962,11 @@ func (s *Store) UpdatePrefs(fn func(*core.Preferences)) {
 	agToggledOn = s.prefs.AGOfficialEnabled && !oldAGOfficial
 	if agBrainChanged || agCLIConfigChanged {
 		if s.agIndex != nil {
-			sources := agTranscriptSources(s.prefs.AGBrainDir, s.prefs.AGCLIConfigDir)
+			var enabledExt []core.AGExternalSourceEntry
+			if strings.TrimSpace(s.prefs.AGBrainDir) == "" && s.agExternalSources != nil {
+				enabledExt = s.agExternalSources.EnabledEntries()
+			}
+			sources := agTranscriptSources(s.prefs.AGBrainDir, s.prefs.AGCLIConfigDir, enabledExt)
 			s.agIndex.SetSources(sources)
 			s.agIndexDir = agTranscriptSourcesKey(sources)
 		}

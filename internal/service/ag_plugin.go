@@ -115,6 +115,25 @@ func (s *Store) UninstallAGPlugin() {
 	go s.runUninstallAGPlugin()
 }
 
+// SetAGPluginCollapsedPeakCost updates the collapsed peak cost display preference
+// and syncs it to any installed plugin preferences.json files.
+func (s *Store) SetAGPluginCollapsedPeakCost(show bool) {
+	v := show
+	s.UpdatePrefs(func(p *core.Preferences) {
+		p.AGPluginShowCollapsedPeak = &v
+	})
+	var dirs []string
+	s.mu.RLock()
+	override := strings.TrimSpace(s.agPluginDirOverride)
+	s.mu.RUnlock()
+	if override == "" {
+		dirs = platform.AGPluginDataDirs()
+	}
+	if len(dirs) > 0 {
+		core.SyncAGPluginCollapsedPeakPref(dirs, show, time.Now())
+	}
+}
+
 func (s *Store) runInstallOrUpdateAGPlugin() {
 	s.mu.Lock()
 	switch s.agPluginStatus {
@@ -125,7 +144,10 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 	proxyURL := s.effectiveProxyLocked()
 	zh := s.prefs.IsChinese()
 	installDir := s.agPluginDirLocked()
+	customCLI := s.prefs.AGAgyCLIPath
 	apiURL := strings.TrimSpace(s.agPluginAPIURL)
+	dirOverride := strings.TrimSpace(s.agPluginDirOverride)
+	showPeak := s.prefs.AGShowCollapsedPeakCost()
 	enforceGitHub := apiURL == ""
 	if apiURL == "" {
 		apiURL = core.AGPluginAPIURL
@@ -305,6 +327,8 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 		_ = core.RewriteAGPluginMCPNodeCommand(stageDir, nodePath)
 	}
 
+	_, wasInstalled := core.ReadInstalledAGPlugin(installDir)
+
 	backupDir := ""
 	if _, err := os.Lstat(installDir); err == nil {
 		backupDir = filepath.Join(parentDir, fmt.Sprintf(".ag-plugin-bak-%d", time.Now().UnixNano()))
@@ -326,11 +350,100 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 		_ = os.RemoveAll(backupDir)
 	}
 
+	if dirOverride == "" {
+		core.SyncAGPluginCollapsedPeakPref(platform.AGPluginDataDirs(), showPeak, time.Now())
+	}
+
 	installedVer, installedOK := core.ReadInstalledAGPlugin(installDir)
 	var cfgNode string
 	var cfgBroken bool
 	if installedOK {
 		cfgNode, cfgBroken = core.ReadAGPluginConfiguredNode(installDir)
+	}
+
+	var reloadRes core.AGPluginReloadResult
+	attemptedReload := false
+	if installedOK && (s.agPluginReloadHook != nil || dirOverride == "") {
+		attemptedReload = true
+		agyBin := platform.LocateAgyBinary(customCLI)
+		if s.agPluginReloadHook != nil {
+			reloadRes = s.agPluginReloadHook(agyBin, filepath.Base(installDir), wasInstalled)
+		} else {
+			reloadRes = core.ReloadAGPluginViaCLI(agyBin, filepath.Base(installDir), wasInstalled, time.Second)
+		}
+	}
+
+	status := AGPluginDone
+	var msg string
+	vTag := ""
+	if installedVer != "" {
+		vTag = " v" + strings.TrimPrefix(installedVer, "v")
+	}
+	if attemptedReload {
+		antigravityOpen := false
+		if dirOverride == "" {
+			for _, p := range platform.ListAntigravityProcesses() {
+				if p.Name == "Antigravity" || p.Name == "Language Server" {
+					antigravityOpen = true
+					break
+				}
+			}
+		}
+		switch reloadRes.Kind {
+		case core.AGPluginReloaded:
+			if antigravityOpen {
+				if zh {
+					msg = fmt.Sprintf("插件已更新至%s 并自动热重载（若侧边栏正开着旧面板，关掉重开即可刷新界面）。", vTag)
+				} else {
+					msg = fmt.Sprintf("Plugin updated to%s and hot-reloaded (reopen the panel if an older view is still open).", vTag)
+				}
+			} else {
+				if zh {
+					msg = fmt.Sprintf("插件已更新至%s 并完成重载。", vTag)
+				} else {
+					msg = fmt.Sprintf("Plugin updated to%s and reloaded.", vTag)
+				}
+			}
+		case core.AGPluginEnabled:
+			if wasInstalled {
+				if zh {
+					msg = fmt.Sprintf("插件已更新至%s 并已启用。", vTag)
+				} else {
+					msg = fmt.Sprintf("Plugin updated to%s and enabled.", vTag)
+				}
+			} else {
+				if zh {
+					msg = fmt.Sprintf("插件%s 已安装并自动启用。", vTag)
+				} else {
+					msg = fmt.Sprintf("Plugin%s installed and enabled.", vTag)
+				}
+			}
+		case core.AGPluginSkippedDisabled:
+			if zh {
+				msg = fmt.Sprintf("插件文件已更新至%s（当前在 Antigravity 中处于停用状态，已保留停用设置）。", vTag)
+			} else {
+				msg = fmt.Sprintf("Plugin files updated to%s (kept disabled to preserve your Antigravity setting).", vTag)
+			}
+		case core.AGPluginDisabledPendingReenable:
+			status = AGPluginError
+			if zh {
+				msg = fmt.Sprintf("插件文件已更新至%s，但自动重新启用失败（%s）。请在 Antigravity 中手动重新启用，或执行 agy plugin enable antigravity-usage-monitor。", vTag, reloadRes.Detail)
+			} else {
+				msg = fmt.Sprintf("Plugin files updated to%s, but automatic re-enable failed (%s). Re-enable it in Antigravity or run agy plugin enable antigravity-usage-monitor.", vTag, reloadRes.Detail)
+			}
+		default:
+			if zh {
+				msg = fmt.Sprintf("已安装%s。在 Antigravity 窗口内无需重启即可加载（若未显示侧边栏图标请按 Ctrl+R 重载窗口）。", vTag)
+			} else {
+				msg = fmt.Sprintf("Installed%s. Antigravity loads it automatically (press Ctrl+R / View > Reload if the icon does not appear).", vTag)
+			}
+		}
+	} else {
+		if zh {
+			msg = fmt.Sprintf("已安装 v%s。在 Antigravity 窗口内无需重启即可加载（若未显示侧边栏图标请按 Ctrl+R 重载窗口）。", installedVer)
+		} else {
+			msg = fmt.Sprintf("Installed v%s. Antigravity loads it automatically (press Ctrl+R / View > Reload if the icon does not appear).", installedVer)
+		}
 	}
 
 	s.mu.Lock()
@@ -342,12 +455,8 @@ func (s *Store) runInstallOrUpdateAGPlugin() {
 	s.agPluginNodePath = nodePath
 	s.agPluginConfiguredNode = cfgNode
 	s.agPluginConfiguredBroken = cfgBroken
-	s.agPluginStatus = AGPluginDone
-	if zh {
-		s.agPluginMessage = fmt.Sprintf("已安装 v%s。在 Antigravity 窗口内无需重启即可加载（若未显示侧边栏图标请按 Ctrl+R 重载窗口）。", installedVer)
-	} else {
-		s.agPluginMessage = fmt.Sprintf("Installed v%s. Antigravity loads it automatically (press Ctrl+R / View > Reload if the icon does not appear).", installedVer)
-	}
+	s.agPluginStatus = status
+	s.agPluginMessage = msg
 	s.mu.Unlock()
 	s.notify()
 }

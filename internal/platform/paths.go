@@ -156,6 +156,41 @@ func AGDesktopSummaryDBPath(customBrainDir string) string {
 	return filepath.Join(filepath.Dir(AGBrainDir(customBrainDir)), "conversation_summaries.db")
 }
 
+// AGDesktopSummaryDBPaths returns canonical Desktop conversation_summaries.db candidate paths
+// (%APPDATA%\Antigravity\conversation_summaries.db and ~/.gemini/antigravity/conversation_summaries.db).
+func AGDesktopSummaryDBPaths(customBrainDir string) []string {
+	var paths []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if p == "" || seen[strings.ToLower(p)] {
+			return
+		}
+		seen[strings.ToLower(p)] = true
+		paths = append(paths, p)
+	}
+	if strings.TrimSpace(customBrainDir) == "" {
+		if cfgDir := AGDesktopConfigDir(); cfgDir != "" {
+			add(filepath.Join(cfgDir, "conversation_summaries.db"))
+		}
+	}
+	add(AGDesktopSummaryDBPath(customBrainDir))
+	return paths
+}
+
+// AGDefaultExcludedRoots returns the built-in Desktop (~/.gemini/antigravity) and CLI
+// (~/.gemini/antigravity-cli) data roots excluded from external source discovery.
+func AGDefaultExcludedRoots(customCLIDir string) []string {
+	var out []string
+	if d := filepath.Dir(DefaultAGBrainDir()); d != "" {
+		out = append(out, d)
+	}
+	if c := AGCLIConfigDir(customCLIDir); c != "" {
+		out = append(out, c)
+	}
+	return out
+}
+
 // AGDesktopConversationsDir returns ~/.gemini/antigravity/conversations.
 func AGDesktopConversationsDir(customBrainDir string) string {
 	return filepath.Join(filepath.Dir(AGBrainDir(customBrainDir)), "conversations")
@@ -207,6 +242,15 @@ func AGCredentialScopeFile() string {
 		return ""
 	}
 	return filepath.Join(dir, "credential-user-scope")
+}
+
+// AGDesktopAppStorageFile returns %APPDATA%\Antigravity\app_storage.json.
+func AGDesktopAppStorageFile() string {
+	dir := AGDesktopConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "app_storage.json")
 }
 
 // LocateAgyBinary finds the agy CLI executable on Windows, preferring customPath if valid.

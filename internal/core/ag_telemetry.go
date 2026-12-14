@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
-	"fmt"
 	"math"
 	"net/url"
 	"os"
@@ -42,12 +41,60 @@ var AGKnownModelEnums = map[int]string{
 	1526: "Gemini 4 Hydrogen (Medium)",
 	1528: "Gemini 4 Hydrogen (XHigh)",
 	1530: "Gemini 4 Hydrogen (High)",
+	1531: "Gemini 4 Hydrogen (XHigh)",
 	1532: "Gemini 4 Neon (High)",
 	1533: "Gemini 4 Neon (Medium)",
 	1535: "Gemini 4 Neon (XHigh)",
 	1537: "Orchestrator (Neon)",
+	1667: "Orchestrator (Carbon)",
 	1668: "Orchestrator (Argon)",
 	1669: "Gemini 4 Hydrogen (Orchestrator)",
+}
+
+type AGThinkingAccountingState string
+
+const (
+	AGThinkingPositive     AGThinkingAccountingState = "positive"
+	AGThinkingExplicitZero AGThinkingAccountingState = "explicit_zero"
+	AGThinkingUnknown      AGThinkingAccountingState = "unknown"
+)
+
+type AGTelemetryMatchConfidence string
+
+const (
+	AGTelemetryExactUnique AGTelemetryMatchConfidence = "exact_unique"
+	AGTelemetryAmbiguous   AGTelemetryMatchConfidence = "ambiguous"
+	AGTelemetryUnmatched   AGTelemetryMatchConfidence = "unmatched"
+)
+
+type AGTurnEvidenceKey struct {
+	TimestampMs     int64
+	InputTokens     int64
+	CacheReadTokens int64
+	OutputTokens    int64
+}
+
+func NewAGTurnEvidenceKey(rec AGTranscriptRecord) AGTurnEvidenceKey {
+	ms := int64(math.Round(float64(rec.Timestamp.UnixNano()) / 1e6))
+	return AGTurnEvidenceKey{
+		TimestampMs:     ms,
+		InputTokens:     max(int64(0), rec.InputTokens),
+		CacheReadTokens: max(int64(0), rec.CacheReadTokens),
+		OutputTokens:    max(int64(0), rec.OutputTokens),
+	}
+}
+
+type AGTurnTelemetryEvidence struct {
+	DBRowIdx           *int
+	MatchConfidence    AGTelemetryMatchConfidence
+	NominalModel       string
+	ThinkingState      AGThinkingAccountingState
+	ThinkingTokens     *int64
+	ChatModelEnum      int
+	UsageModelEnum     int
+	ExecutionModelEnum int
+	RawModelID         string
+	DisplayModelName   string
 }
 
 var agKnownModelEnumValues = func() map[string]bool {
@@ -61,33 +108,63 @@ var agKnownModelEnumValues = func() map[string]bool {
 // AGConversationGenMetadataRow holds bounded numeric telemetry & model metadata decoded from
 // `gen_metadata` in conversations/<id>.db. Never exposes prompt/reply text.
 type AGConversationGenMetadataRow struct {
+	RowIdx             int
+	HasRowIdx          bool
 	InputTokens        int64
 	CacheReadTokens    int64
 	OutputTokens       int64
 	ThinkingTokens     int64 // 0 when absent/invalid
 	HasThinking        bool
+	ThinkingState      AGThinkingAccountingState
 	TTFTMs             int64
 	HasTTFT            bool
 	StreamingMs        int64
 	HasStreaming       bool
 	ModelEnum          int
+	UsageModelEnum     int
 	ModelName          string
+	RawModelID         string
+	DisplayModelName   string
 	ExecutionModelEnum int
 }
 
 // NewAGConversationGenMetadataRow constructs a bounds-validated gen_metadata row.
 func NewAGConversationGenMetadataRow(input, cacheRead, output int64, thinking *int64, ttftMs, streamingMs *int64, modelEnum int, modelName string, execEnum int) AGConversationGenMetadataRow {
+	return newAGConversationGenMetadataRowFull(0, false, input, cacheRead, output, thinking, nil, ttftMs, streamingMs, modelEnum, 0, modelName, "", modelName, execEnum)
+}
+
+func newAGConversationGenMetadataRowFull(rowIdx int, hasRowIdx bool, input, cacheRead, output int64, rawThinking, rawReply *int64, ttftMs, streamingMs *int64, modelEnum, usageEnum int, modelName, rawModelID, displayModelName string, execEnum int) AGConversationGenMetadataRow {
 	row := AGConversationGenMetadataRow{
+		RowIdx:             rowIdx,
+		HasRowIdx:          hasRowIdx,
 		InputTokens:        max(int64(0), input),
 		CacheReadTokens:    max(int64(0), cacheRead),
 		OutputTokens:       max(int64(0), output),
+		ThinkingState:      AGThinkingUnknown,
 		ModelEnum:          modelEnum,
+		UsageModelEnum:     usageEnum,
 		ModelName:          strings.TrimSpace(modelName),
+		RawModelID:         strings.TrimSpace(rawModelID),
+		DisplayModelName:   strings.TrimSpace(displayModelName),
 		ExecutionModelEnum: execEnum,
 	}
-	if thinking != nil && *thinking > 0 && *thinking <= row.OutputTokens {
-		row.ThinkingTokens = *thinking
-		row.HasThinking = true
+	if row.ModelName == "" {
+		if row.DisplayModelName != "" {
+			row.ModelName = row.DisplayModelName
+		} else {
+			row.ModelName = row.RawModelID
+		}
+	}
+	if rawThinking != nil {
+		if *rawThinking > 0 && *rawThinking <= row.OutputTokens {
+			row.ThinkingTokens = *rawThinking
+			row.HasThinking = true
+			row.ThinkingState = AGThinkingPositive
+		} else if *rawThinking == 0 && row.OutputTokens > 0 {
+			row.ThinkingState = AGThinkingExplicitZero
+		}
+	} else if row.OutputTokens > 0 && rawReply != nil && *rawReply == row.OutputTokens {
+		row.ThinkingState = AGThinkingExplicitZero
 	}
 	if ttftMs != nil && *ttftMs >= 0 && *ttftMs <= AGMaxTelemetryDurationMs {
 		row.TTFTMs = *ttftMs
@@ -257,12 +334,16 @@ func agDecodeDurationMs(b []byte, depth int) *int64 {
 
 var (
 	agChatWanted     = map[int]bool{3: true, 4: true, 11: true, 12: true, 19: true, 21: true}
-	agUsageWanted    = map[int]bool{2: true, 3: true, 5: true, 9: true}
+	agUsageWanted    = map[int]bool{1: true, 2: true, 3: true, 5: true, 9: true, 10: true}
 	agPlanExecWanted = map[int]bool{1: true}
 )
 
 // DecodeAGGenMetadataRow decodes one protobuf row from `gen_metadata.data`.
 func DecodeAGGenMetadataRow(blob []byte) (AGConversationGenMetadataRow, bool) {
+	return decodeAGGenMetadataRowWithIdx(blob, 0, false)
+}
+
+func decodeAGGenMetadataRowWithIdx(blob []byte, rowIdx int, hasRowIdx bool) (AGConversationGenMetadataRow, bool) {
 	chatSlice, ok := agFirstBytesSlice(blob, 1)
 	if !ok {
 		return AGConversationGenMetadataRow{}, false
@@ -280,22 +361,32 @@ func DecodeAGGenMetadataRow(blob []byte) (AGConversationGenMetadataRow, bool) {
 		return AGConversationGenMetadataRow{}, false
 	}
 
+	usageModelEnum := 0
+	if rawUsageEnum, ok := agFirstInt64Field(usage, 1); ok && rawUsageEnum > 0 && rawUsageEnum <= 1_000_000 {
+		usageModelEnum = int(rawUsageEnum)
+	}
 	inTok, _ := agFirstInt64Field(usage, 2)
 	outTok, _ := agFirstInt64Field(usage, 3)
 	cacheTok, _ := agFirstInt64Field(usage, 5)
-	var thinkingPtr *int64
+	var thinkingPtr, replyPtr *int64
 	if rawK, ok := agFirstInt64Field(usage, 9); ok {
 		v := rawK
 		thinkingPtr = &v
+	}
+	if rawR, ok := agFirstInt64Field(usage, 10); ok {
+		v := rawR
+		replyPtr = &v
 	}
 
 	modelEnum := 0
 	if rawEnum, ok := agFirstInt64Field(chat, 3); ok && rawEnum > 0 && rawEnum <= 1_000_000 {
 		modelEnum = int(rawEnum)
 	}
-	modelName := agFirstStringField(chat, 21)
+	rawModelID := agFirstStringField(chat, 19)
+	displayModelName := agFirstStringField(chat, 21)
+	modelName := displayModelName
 	if modelName == "" {
-		modelName = agFirstStringField(chat, 19)
+		modelName = rawModelID
 	}
 
 	var ttftPtr, streamPtr *int64
@@ -317,7 +408,11 @@ func DecodeAGGenMetadataRow(blob []byte) (AGConversationGenMetadataRow, bool) {
 		}
 	}
 
-	return NewAGConversationGenMetadataRow(inTok, cacheTok, outTok, thinkingPtr, ttftPtr, streamPtr, modelEnum, modelName, execEnum), true
+	return newAGConversationGenMetadataRowFull(
+		rowIdx, hasRowIdx, inTok, cacheTok, outTok,
+		thinkingPtr, replyPtr, ttftPtr, streamPtr,
+		modelEnum, usageModelEnum, modelName, rawModelID, displayModelName, execEnum,
+	), true
 }
 
 func isValidAGConversationID(id string) bool {
@@ -335,17 +430,14 @@ func isValidAGConversationID(id string) bool {
 }
 
 func agConversationDBSignature(dbPath string) (sig string, walSize int64, regularOK bool) {
-	info, err := os.Lstat(dbPath)
-	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	sig, ok := AGDatabaseFileSignature(dbPath)
+	if !ok {
 		return "missing", 0, false
 	}
-	walSig := ""
 	if wInfo, wErr := os.Lstat(dbPath + "-wal"); wErr == nil && !wInfo.IsDir() && wInfo.Mode()&os.ModeSymlink == 0 {
 		walSize = wInfo.Size()
-		walSig = fmt.Sprintf("%d:%d", wInfo.ModTime().UnixNano(), walSize)
 	}
-	dbSig := fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
-	return dbSig + "|" + walSig, walSize, true
+	return sig, walSize, true
 }
 
 func sqliteImmutableReadOnlyURI(dbPath string, hasActiveWAL bool) string {
@@ -386,7 +478,7 @@ func ReadAGConversationGenMetadata(dbPath string) (rows []AGConversationGenMetad
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	qRows, err := db.QueryContext(ctx, "SELECT data FROM gen_metadata ORDER BY idx ASC;")
+	qRows, err := db.QueryContext(ctx, "SELECT idx, data FROM gen_metadata ORDER BY idx ASC;")
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
@@ -397,12 +489,13 @@ func ReadAGConversationGenMetadata(dbPath string) (rows []AGConversationGenMetad
 	defer qRows.Close()
 
 	for qRows.Next() {
+		var rowIdx int
 		var blob []byte
-		if err := qRows.Scan(&blob); err != nil {
+		if err := qRows.Scan(&rowIdx, &blob); err != nil {
 			continue
 		}
 		if len(blob) > 0 {
-			if decoded, ok := DecodeAGGenMetadataRow(blob); ok {
+			if decoded, ok := decodeAGGenMetadataRowWithIdx(blob, rowIdx, true); ok {
 				rows = append(rows, decoded)
 			}
 		}
@@ -449,7 +542,14 @@ func IsTrustedAGModelNameCandidate(raw string, at time.Time) bool {
 	if AGModelPriorityLevel(trimmed) != 3 {
 		return false
 	}
-	return agKnownModelEnumValues[trimmed] || AGPriceForAt(trimmed, at) != nil
+	if agKnownModelEnumValues[trimmed] {
+		return true
+	}
+	id := ParseStrictAGModelIdentity(trimmed)
+	if id.Family == "unknown" || id.IsOrchestratorWrapper {
+		return false
+	}
+	return AGPriceForAt(trimmed, at) != nil
 }
 
 // ResolveAGEnrichedModel upgrades Level <= 2 (Orchestrator family / unknown) models using
@@ -461,6 +561,8 @@ func ResolveAGEnrichedModel(transcriptModel string, at time.Time, row AGConversa
 	candidate := ""
 	if row.ModelName != "" && IsTrustedAGModelNameCandidate(row.ModelName, at) {
 		candidate = row.ModelName
+	} else if mapped, ok := AGKnownModelEnums[row.UsageModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
+		candidate = mapped
 	} else if mapped, ok := AGKnownModelEnums[row.ModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
 		candidate = mapped
 	} else if row.ExecutionModelEnum > 0 && row.ModelEnum == row.ExecutionModelEnum {
@@ -480,14 +582,28 @@ func ResolveAGEnrichedModel(transcriptModel string, at time.Time, row AGConversa
 // EnrichAGTranscriptRecords enriches transcript records with `gen_metadata` rows using strict
 // ordered finite-lookahead `(InputTokens, CacheReadTokens, OutputTokens)` triplet equality.
 func EnrichAGTranscriptRecords(records []AGTranscriptRecord, genRows []AGConversationGenMetadataRow, lookahead int, resolveModels bool) ([]AGTranscriptRecord, int) {
+	out, matched, _ := EnrichAGTranscriptRecordsWithEvidence(records, nil, genRows, lookahead, resolveModels)
+	return out, matched
+}
+
+// EnrichAGTranscriptRecordsWithEvidence enriches transcript records and returns per-turn DB telemetry
+// evidence including exact_unique vs ambiguous match confidence for routing anomaly detection.
+func EnrichAGTranscriptRecordsWithEvidence(
+	records []AGTranscriptRecord,
+	nominalModels []string,
+	genRows []AGConversationGenMetadataRow,
+	lookahead int,
+	resolveModels bool,
+) ([]AGTranscriptRecord, int, map[AGTurnEvidenceKey]AGTurnTelemetryEvidence) {
 	if len(records) == 0 || len(genRows) == 0 {
-		return records, 0
+		return records, 0, nil
 	}
 	if lookahead <= 0 {
 		lookahead = agDefaultMatchLookahead
 	}
 	out := make([]AGTranscriptRecord, len(records))
 	copy(out, records)
+	evidence := make(map[AGTurnEvidenceKey]AGTurnTelemetryEvidence)
 
 	genCursor := 0
 	matched := 0
@@ -495,13 +611,16 @@ func EnrichAGTranscriptRecords(records []AGTranscriptRecord, genRows []AGConvers
 		rec := out[i]
 		upper := min(len(genRows), genCursor+lookahead)
 		found := -1
+		tripletMatches := 0
 		for j := genCursor; j < upper; j++ {
 			g := genRows[j]
 			if g.InputTokens == rec.InputTokens &&
 				g.CacheReadTokens == rec.CacheReadTokens &&
 				g.OutputTokens == rec.OutputTokens {
-				found = j
-				break
+				if found < 0 {
+					found = j
+				}
+				tripletMatches++
 			}
 		}
 		if found < 0 {
@@ -510,6 +629,53 @@ func EnrichAGTranscriptRecords(records []AGTranscriptRecord, genRows []AGConvers
 		g := genRows[found]
 		genCursor = found + 1
 		matched++
+
+		dupRec := false
+		rLow := max(0, i-lookahead+1)
+		rHigh := min(len(records), i+lookahead)
+		for r := rLow; r < rHigh; r++ {
+			if r == i {
+				continue
+			}
+			other := records[r]
+			if other.InputTokens == rec.InputTokens &&
+				other.CacheReadTokens == rec.CacheReadTokens &&
+				other.OutputTokens == rec.OutputTokens {
+				dupRec = true
+				break
+			}
+		}
+
+		conf := AGTelemetryAmbiguous
+		if tripletMatches == 1 && !dupRec {
+			conf = AGTelemetryExactUnique
+		}
+		nom := rec.Model
+		if i < len(nominalModels) && strings.TrimSpace(nominalModels[i]) != "" {
+			nom = nominalModels[i]
+		}
+		var idxPtr *int
+		if g.HasRowIdx {
+			v := g.RowIdx
+			idxPtr = &v
+		}
+		var thinkPtr *int64
+		if g.HasThinking {
+			v := g.ThinkingTokens
+			thinkPtr = &v
+		}
+		evidence[NewAGTurnEvidenceKey(rec)] = AGTurnTelemetryEvidence{
+			DBRowIdx:           idxPtr,
+			MatchConfidence:    conf,
+			NominalModel:       nom,
+			ThinkingState:      g.ThinkingState,
+			ThinkingTokens:     thinkPtr,
+			ChatModelEnum:      g.ModelEnum,
+			UsageModelEnum:     g.UsageModelEnum,
+			ExecutionModelEnum: g.ExecutionModelEnum,
+			RawModelID:         g.RawModelID,
+			DisplayModelName:   g.DisplayModelName,
+		}
 
 		if resolveModels {
 			out[i].Model = ResolveAGEnrichedModel(rec.Model, rec.Timestamp, g)
@@ -525,5 +691,5 @@ func EnrichAGTranscriptRecords(records []AGTranscriptRecord, genRows []AGConvers
 			out[i].StreamingMs = g.StreamingMs
 		}
 	}
-	return out, matched
+	return out, matched, evidence
 }

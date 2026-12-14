@@ -461,13 +461,27 @@ func TestClassifyAGAuthProbeFailure(t *testing.T) {
 		t.Fatalf("expected transient Failed on oauth EOF, got %+v", res)
 	}
 
-	// 3. Keyring holds token -> never claim logged out on timeout
+	// 3. Keyring holds token -> never claim logged out on timeout (even if stdout/log mentioned login)
 	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] keyringauth: loaded token", true)
 	if res.Kind != AGSyncFailed {
 		t.Fatalf("expected Failed when keyring token exists, got %+v", res)
 	}
+	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] keyringauth: loaded token\nYou are not logged into Antigravity.", false)
+	if res.Kind != AGSyncFailed {
+		t.Fatalf("expected Failed when keyring token exists alongside not-logged-in log, got %+v", res)
+	}
 
-	// 4. Authenticating timeout without keyring token or network error -> AuthRequired
+	// 4. Explicit CLI unauthenticated messages -> AuthRequired even without authenticating timeout
+	res = ClassifyAGAuthProbeFailure("E1214 16:08:03] error getting token source: You are not logged into Antigravity.", false)
+	if res.Kind != AGSyncAuthRequired {
+		t.Fatalf("expected AuthRequired on 'You are not logged into Antigravity.', got %+v", res)
+	}
+	res = ClassifyAGAuthProbeFailure("I1214 16:08:03] auth_manager.go:218] Starting OAuth authentication flow", false)
+	if res.Kind != AGSyncAuthRequired {
+		t.Fatalf("expected AuthRequired on Starting OAuth authentication flow, got %+v", res)
+	}
+
+	// 5. Authenticating timeout without keyring token or network error -> AuthRequired
 	res = ClassifyAGAuthProbeFailure("I1128 08:00:00] starting cli", true)
 	if res.Kind != AGSyncAuthRequired {
 		t.Fatalf("expected AuthRequired on clean authenticating timeout, got %+v", res)
@@ -618,5 +632,120 @@ func TestAGOfflineAccountSwitchUsesCredScopeModTimeAndBackdates(t *testing.T) {
 	}
 	if !s2.pstate.AGTimeline.Segments[1].Start.Equal(credSwitchAt.UTC()) || s2.pstate.AGTimeline.Segments[0].End == nil || !s2.pstate.AGTimeline.Segments[0].End.Equal(credSwitchAt.UTC()) {
 		t.Fatalf("expected backdated boundary %v, got %+v", credSwitchAt.UTC(), s2.pstate.AGTimeline.Segments)
+	}
+}
+
+func TestStoreAntigravityDesktopAccountMismatchSwitchesActiveAccountAndClearsStaleQuota(t *testing.T) {
+	tmp := t.TempDir()
+	brainDir := filepath.Join(tmp, "brain")
+	cliDir := filepath.Join(tmp, "cli")
+	deskDir := filepath.Join(tmp, "desktop")
+	convDir := filepath.Join(brainDir, "conv-mismatch", ".system_generated", "logs")
+	_ = os.MkdirAll(convDir, 0o755)
+	_ = os.MkdirAll(cliDir, 0o755)
+	_ = os.MkdirAll(deskDir, 0o755)
+
+	now := time.Now().UTC()
+	oldSnapAt := now.Add(-4 * time.Hour)
+	credSwitchAt := now.Add(-15 * time.Minute)
+	preTurn := now.Add(-2 * time.Hour)
+	postTurn := now.Add(-5 * time.Minute)
+
+	scopeFile := filepath.Join(deskDir, "credential-user-scope")
+	if err := os.WriteFile(scopeFile, []byte("scope-new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(scopeFile, credSwitchAt, credSwitchAt); err != nil {
+		t.Fatal(err)
+	}
+	appStorageFile := filepath.Join(deskDir, "app_storage.json")
+	if err := os.WriteFile(appStorageFile, []byte(`{"agy.onboarding.lastLoginUsername":"New@Gmail.com"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptPath := filepath.Join(convDir, "transcript.jsonl")
+	recPre := `{"created_at":"` + preTurn.Format(time.RFC3339) + `","model":"gemini-4-neon","input_tokens":50000,"cache_read_tokens":0,"output_tokens":5000}` + "\n"
+	recPost := `{"created_at":"` + postTurn.Format(time.RFC3339) + `","model":"gemini-4-neon","input_tokens":10000,"cache_read_tokens":0,"output_tokens":1000}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(recPre+recPost), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snapPath := filepath.Join(cliDir, "usage-monitor-snapshot.json")
+	snapOld := `{"plan_tier":"Google AI Pro","email":"old@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.4,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.3,"reset_in_seconds":345600}},"_captured_at":"` + oldSnapAt.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(snapPath, []byte(snapOld), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prefs := core.DefaultPreferences()
+	prefs.AGOfficialEnabled = false
+	prefs.AGBrainDir = brainDir
+	prefs.AGCLIConfigDir = cliDir
+
+	s := &Store{
+		dataDir:                  tmp,
+		prefsPath:                filepath.Join(tmp, "prefs.json"),
+		indexPath:                filepath.Join(tmp, "index.gob"),
+		statePath:                filepath.Join(tmp, "state.json"),
+		prefs:                    prefs,
+		index:                    core.NewUsageIndex(),
+		agCredScopePathOverride:  scopeFile,
+		agAppStoragePathOverride: appStorageFile,
+		pstate: persistedState{
+			Budget: core.NewRequestBudget(now),
+			AGTimeline: core.AGAccountTimeline{
+				Segments: []core.AGAccountSegment{
+					{Email: "old@gmail.com", Start: now.Add(-24 * time.Hour)},
+				},
+			},
+		},
+	}
+
+	// 1. Stale old@gmail.com snapshot + newer credential-user-scope + Desktop new@gmail.com
+	// -> switches ActiveEmail to new@gmail.com, clears stale buckets, flags SnapshotMismatchEmail,
+	// and isolates local stats so only post-switch requests count for new@gmail.com.
+	s.RefreshAntigravity(false)
+	st := s.ViewState()
+	if st.AG.ActiveEmail != "new@gmail.com" {
+		t.Fatalf("expected ActiveEmail=new@gmail.com, got %q", st.AG.ActiveEmail)
+	}
+	if st.AG.SnapshotMismatchEmail != "old@gmail.com" {
+		t.Fatalf("expected SnapshotMismatchEmail=old@gmail.com, got %q", st.AG.SnapshotMismatchEmail)
+	}
+	if len(st.AG.OfficialReport.Buckets) != 0 || st.AG.OfficialReport.HasSnapshot() {
+		t.Fatalf("expected stale previous account quota cleared on mismatch, got %+v", st.AG.OfficialReport)
+	}
+	if !st.AG.LocalAccountFiltered || st.AG.LocalReport.Today.RequestCount != 1 {
+		t.Fatalf("expected post-switch local account filter with 1 request, got filtered=%v reqs=%d",
+			st.AG.LocalAccountFiltered, st.AG.LocalReport.Today.RequestCount)
+	}
+
+	// 2. Subsequent fresh snapshot for new@gmail.com clears SnapshotMismatchEmail and restores quotas.
+	snapNew := `{"plan_tier":"Google AI Ultra","email":"new@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.9,"reset_in_seconds":3600},"gemini-weekly":{"remaining_fraction":0.85,"reset_in_seconds":345600}},"_captured_at":"` + now.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(snapPath, []byte(snapNew), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.RefreshAntigravity(false)
+	st = s.ViewState()
+	if st.AG.SnapshotMismatchEmail != "" {
+		t.Fatalf("expected SnapshotMismatchEmail cleared after fresh snapshot, got %q", st.AG.SnapshotMismatchEmail)
+	}
+	if !st.AG.OfficialReport.HasSnapshot() || st.AG.OfficialReport.PrimaryFiveHour == nil || st.AG.OfficialReport.PrimaryFiveHour.UsedPercentInt() != 10 {
+		t.Fatalf("expected restored 5h=10%% for new@gmail.com, got %+v", st.AG.OfficialReport)
+	}
+
+	// 3. Fresh CLI snapshot captured AFTER credSwitchAt for another account (e.g. cli-only login)
+	// must win over older Desktop app_storage.json with no false mismatch.
+	snapFreshCLI := `{"plan_tier":"Google AI Pro","email":"cli@gmail.com","quota":{"gemini-5h":{"remaining_fraction":0.8,"reset_in_seconds":3600}},"_captured_at":"` + now.Add(time.Minute).Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(snapPath, []byte(snapFreshCLI), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.RefreshAntigravity(false)
+	st = s.ViewState()
+	if st.AG.SnapshotMismatchEmail != "" {
+		t.Fatalf("expected no mismatch when CLI snapshot is newer than credSwitchAt, got %q", st.AG.SnapshotMismatchEmail)
+	}
+	if st.AG.ActiveEmail != "cli@gmail.com" || len(st.AG.OfficialReport.Buckets) == 0 {
+		t.Fatalf("expected fresh CLI account cli@gmail.com to win, got active=%q buckets=%d",
+			st.AG.ActiveEmail, len(st.AG.OfficialReport.Buckets))
 	}
 }

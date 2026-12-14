@@ -38,6 +38,10 @@ var (
 	IconCheck   = wrapIconSVG(`<path d="m5 12.5 4.5 4.5L19 7.5"/>`)
 	IconGlobe   = wrapIconSVG(`<circle cx="12" cy="12" r="8.6"/><path d="M3.6 12h16.8"/><path d="M12 3.4c2.2 2.3 3.4 5.2 3.4 8.6s-1.2 6.3-3.4 8.6c-2.2-2.3-3.4-5.2-3.4-8.6S9.8 5.7 12 3.4Z"/>`)
 	IconShield  = wrapIconSVG(`<path d="M12 3.2 5 6.2v5.4c0 4.5 3 8 7 9.2 4-1.2 7-4.7 7-9.2V6.2Z"/><path d="m9.2 12.2 2 2 3.8-4.2"/>`)
+	IconSearch  = wrapIconSVG(`<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/>`)
+	IconTrash   = wrapIconSVG(`<path d="M4.5 6.5h15"/><path d="M9.5 4h5"/><path d="M6.8 6.5 7.6 19a1.8 1.8 0 0 0 1.8 1.6h5.2a1.8 1.8 0 0 0 1.8-1.6l.8-12.5"/>`)
+	IconEdit    = wrapIconSVG(`<path d="M12.5 5.5 18.5 11.5 8 20H4v-4Z"/><path d="m10.5 7.5 6 6"/>`)
+	IconClose   = wrapIconSVG(`<path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/>`)
 )
 
 // ClaudeLogo draws the official 248x248 Claude sunburst vector at any size.

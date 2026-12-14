@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,52 +18,86 @@ import (
 )
 
 type AGViewState struct {
-	LocalReport          core.AGLocalUsageReport
-	OfficialReport       core.AGOfficialQuotaReport
-	Execution            core.AGExecutionState
-	BridgeStatus         core.AGBridgeStatus
-	CLIBinaryPath        string
-	Processes            []platform.ClaudeTask
-	RunningAgents        core.AGRunningAgentSummary
-	WeeklyQuotaEstimate  *core.AGQuotaCapacityEstimate
-	IsRefreshing         bool
-	IsSyncing            bool
-	AuthRequired         bool
-	Feedback             string
-	BrainDir             string
-	HasBrainDir          bool
-	CLIConfigDir         string
-	SnapshotPath         string
-	SavedFullWeekCostUSD float64
-	SavedFullWeekTokens  int64
-	HasMultipleAccounts  bool
-	LocalAccountFiltered bool
+	LocalReport                  core.AGLocalUsageReport
+	OfficialReport               core.AGOfficialQuotaReport
+	Execution                    core.AGExecutionState
+	BridgeStatus                 core.AGBridgeStatus
+	CLIBinaryPath                string
+	Processes                    []platform.ClaudeTask
+	RunningAgents                core.AGRunningAgentSummary
+	SessionActivities            map[string]core.AGSessionActivitySnapshot
+	CalibrationWeekGeminiCostUSD *float64
+	ExternalSources              []core.AGExternalSourceEntry
+	IsScanningExternalSources    bool
+	ExternalScanFeedback         string
+	ExternalScanFeedbackIsError  bool
+	IsInspectingManualDir        bool
+	ManualPickedPath             string
+	ManualInspection             *core.AGDirectoryInspectionResult
+	WeeklyQuotaEstimate          *core.AGQuotaCapacityEstimate
+	IsRefreshing                 bool
+	IsSyncing                    bool
+	AuthRequired                 bool
+	Feedback                     string
+	BrainDir                     string
+	HasBrainDir                  bool
+	CLIConfigDir                 string
+	SnapshotPath                 string
+	SavedFullWeekCostUSD         float64
+	SavedFullWeekTokens          int64
+	ActiveEmail                  string
+	SnapshotMismatchEmail        string
+	HasMultipleAccounts          bool
+	LocalAccountFiltered         bool
 }
 
-func agTranscriptSources(customBrain, customCLI string) []core.AGTranscriptSource {
+func agTranscriptSources(customBrain, customCLI string, externalEntries []core.AGExternalSourceEntry) []core.AGTranscriptSource {
 	if strings.TrimSpace(customBrain) != "" {
 		b := platform.AGBrainDir(customBrain)
 		return []core.AGTranscriptSource{{
-			BrainDir:         b,
-			ConversationsDir: platform.AGDesktopConversationsDir(b),
+			BrainDir:                  b,
+			ConversationsDir:          platform.AGDesktopConversationsDir(b),
+			SourceID:                  "desktop",
+			SourceKind:                core.AGSourceDesktop,
+			IncludeInQuotaCalibration: true,
 		}}
 	}
-	return []core.AGTranscriptSource{
+	sources := []core.AGTranscriptSource{
 		{
-			BrainDir:         platform.AGBrainDir(""),
-			ConversationsDir: platform.AGDesktopConversationsDir(""),
+			BrainDir:                  platform.AGBrainDir(""),
+			ConversationsDir:          platform.AGDesktopConversationsDir(""),
+			SourceID:                  "desktop",
+			SourceKind:                core.AGSourceDesktop,
+			IncludeInQuotaCalibration: true,
 		},
 		{
-			BrainDir:         platform.AGCLIBrainDir(customCLI),
-			ConversationsDir: platform.AGCLIConversationsDir(customCLI),
+			BrainDir:                  platform.AGCLIBrainDir(customCLI),
+			ConversationsDir:          platform.AGCLIConversationsDir(customCLI),
+			SourceID:                  "cli",
+			SourceKind:                core.AGSourceCLI,
+			IncludeInQuotaCalibration: true,
 		},
 	}
+	for _, ext := range externalEntries {
+		if ext.Status != core.AGExtStatusEnabled {
+			continue
+		}
+		sources = append(sources, core.AGTranscriptSource{
+			BrainDir:                  ext.BrainDir(),
+			ConversationsDir:          ext.ConversationsDir(),
+			SourceID:                  ext.ID,
+			SourceKind:                core.AGSourceExternal,
+			DisplayLabel:              ext.Label,
+			IncludeInQuotaCalibration: ext.IncludeInQuotaCalibration,
+		})
+	}
+	return sources
 }
 
 func agTranscriptSourcesKey(sources []core.AGTranscriptSource) string {
 	var parts []string
 	for _, s := range sources {
-		parts = append(parts, s.BrainDir+"|"+s.ConversationsDir)
+		parts = append(parts, fmt.Sprintf("%s|%s|%s|%s|%s|%t", s.BrainDir, s.ConversationsDir, s.SourceID, s.SourceKind, s.DisplayLabel, s.IncludeInQuotaCalibration))
 	}
 	return strings.Join(parts, ";")
 }
@@ -77,6 +113,27 @@ func (s *Store) ensureAGLocked() {
 		}
 		s.agLedger = core.NewAGUsageLedger(ledgerPath)
 	}
+	if s.agTopologyStore == nil {
+		topoPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			topoPath = filepath.Join(s.dataDir, "usage-monitor-topology-v1.json")
+		}
+		s.agTopologyStore = core.NewAGTopologyStore(topoPath)
+	}
+	if s.agAttributionStore == nil {
+		attrPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			attrPath = filepath.Join(s.dataDir, "usage-monitor-attribution-v1.json")
+		}
+		s.agAttributionStore = core.NewAGSourceAttributionStore(attrPath)
+	}
+	if s.agExternalSources == nil {
+		srcPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			srcPath = filepath.Join(s.dataDir, "usage-monitor-sources-v1.json")
+		}
+		s.agExternalSources = core.NewAGExternalSourceStore(srcPath, platform.AGDefaultExcludedRoots(s.prefs.AGCLIConfigDir))
+	}
 	if s.agQuotaEstimator == nil {
 		calPath := ""
 		if strings.TrimSpace(s.dataDir) != "" {
@@ -87,11 +144,22 @@ func (s *Store) ensureAGLocked() {
 	if s.agRunningDetector == nil {
 		s.agRunningDetector = core.NewAGRunningAgentDetector()
 	}
-	sources := agTranscriptSources(s.prefs.AGBrainDir, s.prefs.AGCLIConfigDir)
+	if s.prefs.AGRoutingAlertsEnabledAt <= 0 || math.IsNaN(s.prefs.AGRoutingAlertsEnabledAt) || math.IsInf(s.prefs.AGRoutingAlertsEnabledAt, 0) {
+		s.prefs.AGRoutingAlertsEnabledAt = float64(time.Now().Unix())
+		if s.prefsPath != "" {
+			_ = core.SavePreferences(s.prefsPath, s.prefs)
+		}
+	}
+	var enabledExt []core.AGExternalSourceEntry
+	if strings.TrimSpace(s.prefs.AGBrainDir) == "" {
+		enabledExt = s.agExternalSources.EnabledEntries()
+	}
+	sources := agTranscriptSources(s.prefs.AGBrainDir, s.prefs.AGCLIConfigDir, enabledExt)
 	srcKey := agTranscriptSourcesKey(sources)
 	if s.agIndex == nil {
 		s.agIndex = core.NewAGTranscriptIndexWithSources(sources)
 		s.agIndex.SetLedger(s.agLedger)
+		s.agIndex.SetAttributionStore(s.agAttributionStore)
 		s.agIndexDir = srcKey
 	} else if !strings.EqualFold(s.agIndexDir, srcKey) {
 		s.agIndex.SetSources(sources)
@@ -125,28 +193,54 @@ func (s *Store) agViewStateLocked() AGViewState {
 		cp := *s.agWeeklyEstimate
 		weeklyEst = &cp
 	}
+	var calWeekGemini *float64
+	if s.agHasCalWeekGeminiCost {
+		v := s.agCalWeekGeminiCostUSD
+		calWeekGemini = &v
+	}
+	var extSources []core.AGExternalSourceEntry
+	if s.agExternalSources != nil {
+		extSources = s.agExternalSources.Snapshot()
+	}
+	var manualInsp *core.AGDirectoryInspectionResult
+	if s.agManualInspection != nil {
+		cp := *s.agManualInspection
+		cp.Candidates = append([]core.AGDiscoveredExternalSource(nil), cp.Candidates...)
+		manualInsp = &cp
+	}
 
 	return AGViewState{
-		LocalReport:          s.agLocal,
-		OfficialReport:       s.agOfficial,
-		Execution:            s.agExecution,
-		BridgeStatus:         s.agBridge,
-		CLIBinaryPath:        s.agCLIPath,
-		Processes:            procs,
-		RunningAgents:        s.agRunningAgents,
-		WeeklyQuotaEstimate:  weeklyEst,
-		IsRefreshing:         s.agRefreshing,
-		IsSyncing:            s.agSyncing,
-		AuthRequired:         s.agAuthRequired,
-		Feedback:             s.agFeedback,
-		BrainDir:             brainDir,
-		HasBrainDir:          brainErr == nil,
-		CLIConfigDir:         cliDir,
-		SnapshotPath:         snapPath,
-		SavedFullWeekCostUSD: savedCost,
-		SavedFullWeekTokens:  savedToks,
-		HasMultipleAccounts:  s.pstate.AGTimeline.HasMultipleAccounts(),
-		LocalAccountFiltered: s.agLocalFiltered,
+		LocalReport:                  s.agLocal,
+		OfficialReport:               s.agOfficial,
+		Execution:                    s.agExecution,
+		BridgeStatus:                 s.agBridge,
+		CLIBinaryPath:                s.agCLIPath,
+		Processes:                    procs,
+		RunningAgents:                s.agRunningAgents,
+		SessionActivities:            maps.Clone(s.agSessionActivities),
+		CalibrationWeekGeminiCostUSD: calWeekGemini,
+		ExternalSources:              extSources,
+		IsScanningExternalSources:    s.agIsScanningExt,
+		ExternalScanFeedback:         s.agExtScanFeedback,
+		ExternalScanFeedbackIsError:  s.agExtScanFeedbackErr,
+		IsInspectingManualDir:        s.agIsInspectingManual,
+		ManualPickedPath:             s.agManualPickedPath,
+		ManualInspection:             manualInsp,
+		WeeklyQuotaEstimate:          weeklyEst,
+		IsRefreshing:                 s.agRefreshing,
+		IsSyncing:                    s.agSyncing,
+		AuthRequired:                 s.agAuthRequired,
+		Feedback:                     s.agFeedback,
+		BrainDir:                     brainDir,
+		HasBrainDir:                  brainErr == nil,
+		CLIConfigDir:                 cliDir,
+		SnapshotPath:                 snapPath,
+		SavedFullWeekCostUSD:         savedCost,
+		SavedFullWeekTokens:          savedToks,
+		ActiveEmail:                  s.agActiveEmailLocked(),
+		SnapshotMismatchEmail:        s.agSnapshotMismatchEmail,
+		HasMultipleAccounts:          s.pstate.AGTimeline.HasMultipleAccounts(),
+		LocalAccountFiltered:         s.agLocalFiltered,
 	}
 }
 
@@ -182,6 +276,41 @@ func (s *Store) agCredScopePathLocked() string {
 	return platform.AGCredentialScopeFile()
 }
 
+func (s *Store) agAppStoragePathLocked() string {
+	if strings.TrimSpace(s.agAppStoragePathOverride) != "" {
+		return s.agAppStoragePathOverride
+	}
+	if strings.TrimSpace(s.agCredScopePathOverride) != "" {
+		return filepath.Join(filepath.Dir(s.agCredScopePathOverride), "app_storage.json")
+	}
+	return platform.AGDesktopAppStorageFile()
+}
+
+func readAGDesktopAccountEmail(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > 8<<20 {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		LastLoginUsername string `json:"agy.onboarding.lastLoginUsername"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	email := core.NormalizeAGEmail(payload.LastLoginUsername)
+	if !strings.Contains(email, "@") {
+		return ""
+	}
+	return email
+}
+
 func readAGCredScope(path string) string {
 	if strings.TrimSpace(path) == "" {
 		return ""
@@ -198,6 +327,7 @@ func readAGCredScope(path string) string {
 
 func (s *Store) startAG() {
 	SweepStaleAGProbeTempDirs()
+	s.scanAGExternalSourcesSilently()
 	s.RefreshAntigravity(false)
 	s.mu.RLock()
 	enabled := s.prefs.AGOfficialEnabled
@@ -207,6 +337,41 @@ func (s *Store) startAG() {
 	}
 	go s.runAGScheduler()
 	go s.startAGWatchers()
+}
+
+func (s *Store) scanAGExternalSourcesSilently() {
+	s.mu.Lock()
+	s.ensureAGLocked()
+	customBrain := strings.TrimSpace(s.prefs.AGBrainDir)
+	customCLI := s.prefs.AGCLIConfigDir
+	extStore := s.agExternalSources
+	s.mu.Unlock()
+	if customBrain != "" || extStore == nil {
+		return
+	}
+	now := time.Now()
+	excluded := platform.AGDefaultExcludedRoots(customCLI)
+	known := core.DiscoverKnownAGSources(platform.HomeDir(), excluded)
+	added := false
+	for _, cand := range known {
+		if entry := extStore.RegisterDiscovered(cand.RootPath, cand.Label, cand.DiscoveredBy, now); entry != nil {
+			added = true
+		}
+	}
+	if added {
+		s.applyAGExternalSourceStoreUpdateLockedSafe()
+	}
+}
+
+func (s *Store) applyAGExternalSourceStoreUpdateLockedSafe() {
+	s.mu.Lock()
+	s.ensureAGLocked()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx != nil {
+		go s.startAGWatchers()
+	}
+	s.notify()
 }
 
 func (s *Store) runAGScheduler() {
@@ -272,6 +437,24 @@ func (s *Store) startAGWatchers() {
 			})
 		}
 	}
+	if strings.TrimSpace(s.prefs.AGBrainDir) == "" {
+		s.mu.RLock()
+		var extDirs []string
+		if s.agExternalSources != nil {
+			for _, e := range s.agExternalSources.EnabledEntries() {
+				extDirs = append(extDirs, e.BrainDir())
+			}
+		}
+		s.mu.RUnlock()
+		for _, bd := range extDirs {
+			if _, err := os.Stat(bd); err == nil {
+				dirCopy := bd
+				go s.watchDir(wctx, dirCopy, true, func() {
+					s.RefreshAntigravity(false)
+				})
+			}
+		}
+	}
 	if desktopDir := platform.AGDesktopConfigDir(); desktopDir != "" {
 		if _, err := os.Stat(desktopDir); err == nil {
 			go s.watchDir(wctx, desktopDir, false, func() {
@@ -300,6 +483,8 @@ func (s *Store) onAGCredentialScopeEvent() bool {
 	syncing := s.agSyncing
 	ctx := s.ctx
 	s.mu.Unlock()
+
+	go s.RefreshAntigravityLocal()
 
 	if !enabled {
 		return true
@@ -387,16 +572,45 @@ func (s *Store) applyAGAccountStateLocked(official core.AGOfficialQuotaReport, n
 	return email, switched
 }
 
-func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, estimator *core.AGQuotaEstimator, snapPath string, billingDay int) (
+func (s *Store) computeAGReports(
+	now time.Time,
+	idx *core.AGTranscriptIndex,
+	topoStore *core.AGTopologyStore,
+	detector *core.AGRunningAgentDetector,
+	estimator *core.AGQuotaEstimator,
+	procs []platform.ClaudeTask,
+	enabledExternal []core.AGExternalSourceEntry,
+	customBrain, customCLI, snapPath, credScopePath, appStoragePath string,
+	billingDay int,
+) (
 	official core.AGOfficialQuotaReport,
 	local core.AGLocalUsageReport,
 	execState core.AGExecutionState,
+	runningAgents core.AGRunningAgentSummary,
+	sessionActivities map[string]core.AGSessionActivitySnapshot,
+	calWeekGeminiCost float64,
+	hasCalWeekGemini bool,
 	weeklyEst *core.AGQuotaCapacityEstimate,
 	activeEmail string,
 	filtered bool,
+	snapshotMismatchEmail string,
 ) {
 	snap := core.LoadAGSnapshot(snapPath)
 	official = core.EvaluateAGQuota(snap, now)
+
+	desktopEmail := readAGDesktopAccountEmail(appStoragePath)
+	snapEmail := core.NormalizeAGEmail(official.Email)
+	credMod, hasCredMod := readAGCredScopeModTime(credScopePath)
+	if desktopEmail != "" {
+		if snapEmail != "" && desktopEmail != snapEmail && hasCredMod &&
+			(official.SnapshotCapturedAt == nil || credMod.After(*official.SnapshotCapturedAt)) {
+			snapshotMismatchEmail = snapEmail
+			official = core.AGOfficialQuotaReport{Email: desktopEmail}
+		} else if snapEmail == "" {
+			official.Email = desktopEmail
+		}
+	}
+
 	var fiveHourReset, weeklyReset *time.Time
 	if official.PrimaryFiveHour != nil {
 		fiveHourReset = official.PrimaryFiveHour.ResetTime
@@ -404,24 +618,100 @@ func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, est
 	if official.PrimaryWeekly != nil {
 		weeklyReset = official.PrimaryWeekly.ResetTime
 	}
-	recs, convCount := idx.Refresh()
+
+	runningAgents = detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLI, enabledExternal, now)
+	convTitles := make(map[string]string, runningAgents.TotalCount())
+	for _, a := range runningAgents.AllAgents() {
+		if a.ID != "" && strings.TrimSpace(a.Title) != "" {
+			convTitles[a.ID] = a.Title
+		}
+	}
+
+	var extDBPaths []string
+	if strings.TrimSpace(customBrain) == "" {
+		for _, e := range enabledExternal {
+			extDBPaths = append(extDBPaths, e.SummaryDBPath())
+		}
+	}
+	var rawTopoRows []core.AGRawTopologyRow
+	if detector != nil {
+		rawTopoRows = detector.LoadTopologyRows(
+			platform.AGDesktopSummaryDBPaths(customBrain),
+			platform.AGCLISummaryDBPath(customCLI),
+			extDBPaths,
+		)
+	}
+	var persistedTopo map[string]core.AGPersistedTopologyEntry
+	if topoStore != nil {
+		persistedTopo = topoStore.Snapshot()
+	}
+	swarmIDs := core.LoadAGSwarmCoordinatorIDs(idx.BrainDirs(), rawTopoRows, persistedTopo)
+	var topology map[string]core.AGTopologyNode
+	if topoStore != nil {
+		topology = topoStore.MergeAndPersist(rawTopoRows, swarmIDs, now, false)
+	} else {
+		topology, _ = core.ResolveMergedAGTopology(rawTopoRows, swarmIDs, nil)
+	}
+
+	scan := idx.RefreshDetailed()
+	toolActivity := idx.ToolActivitySnapshot(now)
+	evidenceByConv, evRev := idx.TelemetryEvidenceSnapshot()
+	switchSigs := idx.TurnSwitchSignalsSnapshot()
+
 	localExec := idx.ExecutionState(now)
 	execState = core.EvaluateAGExecution(localExec, official, now)
 
 	s.mu.Lock()
 	activeEmail, _ = s.applyAGAccountStateLocked(official, now)
 	includeAll := s.prefs.AGSpendAllAccounts
-	filteredRecs, filteredConvCount, isFiltered := s.pstate.AGTimeline.FilterRecords(recs, activeEmail, includeAll)
+	filteredRecs, filteredConvCount, isFiltered := s.pstate.AGTimeline.FilterRecords(scan.Records, activeEmail, includeAll)
 	if !isFiltered {
-		filteredConvCount = convCount
+		filteredConvCount = scan.ConversationCount
+	}
+	filteredCalRecs := scan.CalibrationEligibleRecords
+	if isFiltered {
+		filteredCalRecs, _, _ = s.pstate.AGTimeline.FilterRecords(scan.CalibrationEligibleRecords, activeEmail, includeAll)
 	}
 	fbCost, fbToks := s.agSavedFullWeekForEmailLocked(activeEmail)
 	s.mu.Unlock()
 
-	local = core.AggregateAGUsageWithWindows(filteredRecs, filteredConvCount, now, fiveHourReset, weeklyReset, billingDay)
+	local = core.AggregateAGUsageFull(
+		filteredRecs,
+		filteredConvCount,
+		now,
+		fiveHourReset,
+		weeklyReset,
+		billingDay,
+		core.AGAggregateOptions{
+			Topology:               topology,
+			EvidenceByConv:         evidenceByConv,
+			SwitchSignalsByConv:    switchSigs,
+			EvidenceRevision:       evRev,
+			ConversationTitles:     convTitles,
+			IncludeRoutingAnalysis: true,
+		},
+	)
+	sessionActivities = core.BuildAGSessionActivities(filteredRecs, topology, toolActivity, local.SessionRoutingHealth, now)
+
+	if len(filteredCalRecs) == len(filteredRecs) {
+		calWeekGeminiCost = local.Week.GeminiCostUSD
+		hasCalWeekGemini = true
+	} else {
+		calLocal := core.AggregateAGUsageFull(
+			filteredCalRecs,
+			filteredConvCount,
+			now,
+			fiveHourReset,
+			weeklyReset,
+			billingDay,
+			core.AGAggregateOptions{IncludeRoutingAnalysis: false},
+		)
+		calWeekGeminiCost = calLocal.Week.GeminiCostUSD
+		hasCalWeekGemini = true
+	}
 
 	if estimator != nil {
-		geminiWeek := core.SummarizeAGGeminiWeekUntil(filteredRecs, now, weeklyReset, official.SnapshotCapturedAt)
+		geminiWeek := core.SummarizeAGGeminiWeekUntil(filteredCalRecs, now, weeklyReset, official.SnapshotCapturedAt)
 		weeklyUsed := 0.0
 		if official.PrimaryWeekly != nil && !official.PrimaryWeekly.IsResetElapsed {
 			weeklyUsed = official.PrimaryWeekly.UsedFraction
@@ -444,38 +734,48 @@ func (s *Store) computeAGReports(now time.Time, idx *core.AGTranscriptIndex, est
 			official.PlanTier,
 		)
 	}
-	return official, local, execState, weeklyEst, activeEmail, isFiltered
+	return official, local, execState, runningAgents, sessionActivities, calWeekGeminiCost, hasCalWeekGemini, weeklyEst, activeEmail, isFiltered, snapshotMismatchEmail
 }
 
-func detectAGRunningAgentsFromProcs(detector *core.AGRunningAgentDetector, procs []platform.ClaudeTask, brainDir, cliDir string, now time.Time) core.AGRunningAgentSummary {
+func detectAGRunningAgentsFromProcs(detector *core.AGRunningAgentDetector, procs []platform.ClaudeTask, customBrain, customCLI string, enabledExternal []core.AGExternalSourceEntry, now time.Time) core.AGRunningAgentSummary {
 	desktopAlive, cliAlive := false, false
 	for _, p := range procs {
 		switch p.Name {
 		case "Antigravity", "Language Server":
 			desktopAlive = true
 		case "agy CLI":
-			cliAlive = true
+			if strings.TrimSpace(p.IsolatedDataRoot) == "" {
+				cliAlive = true
+			}
 		}
 	}
+
+	var extSpecs []core.AGExternalAgentDBSpec
+	if strings.TrimSpace(customBrain) == "" {
+		for _, ext := range enabledExternal {
+			alive := false
+			for _, p := range procs {
+				if p.Name == "agy CLI" && strings.TrimSpace(p.IsolatedDataRoot) != "" &&
+					core.AGPathsEqual(p.IsolatedDataRoot, ext.RootPath) {
+					alive = true
+					break
+				}
+			}
+			extSpecs = append(extSpecs, core.AGExternalAgentDBSpec{
+				SourceID:     ext.ID,
+				Label:        ext.Label,
+				DatabasePath: ext.SummaryDBPath(),
+				ProcessAlive: alive,
+			})
+		}
+	}
+
+	deskDBs := platform.AGDesktopSummaryDBPaths(customBrain)
+	cliDB := platform.AGCLISummaryDBPath(customCLI)
 	if detector == nil {
-		if !desktopAlive && !cliAlive {
-			return core.AGRunningAgentSummary{}
-		}
-		return core.DetectAGRunningAgents(
-			platform.AGDesktopSummaryDBPath(brainDir),
-			platform.AGCLISummaryDBPath(cliDir),
-			desktopAlive,
-			cliAlive,
-			now,
-		)
+		detector = core.NewAGRunningAgentDetector()
 	}
-	return detector.Detect(
-		platform.AGDesktopSummaryDBPath(brainDir),
-		platform.AGCLISummaryDBPath(cliDir),
-		desktopAlive,
-		cliAlive,
-		now,
-	)
+	return detector.DetectMulti(deskDBs, cliDB, desktopAlive, cliAlive, extSpecs, now)
 }
 
 func (s *Store) syncAGFullWeekBasisLocked(official core.AGOfficialQuotaReport, local core.AGLocalUsageReport, weeklyEst *core.AGQuotaCapacityEstimate, activeEmail string) {
@@ -567,32 +867,76 @@ func (s *Store) SetActiveProvider(p core.ProviderKind) {
 }
 
 func (s *Store) RefreshAntigravity(forceSync bool) {
+	now := time.Now()
+	procs := platform.ListAntigravityProcesses()
+
 	s.mu.Lock()
 	s.ensureAGLocked()
-	idx := s.agIndex
-	estimator := s.agQuotaEstimator
-	detector := s.agRunningDetector
-	inst := s.agBridgeInstallerLocked()
 	customCLI := s.prefs.AGAgyCLIPath
 	customBrain := s.prefs.AGBrainDir
 	customCLIDir := s.prefs.AGCLIConfigDir
 	billingDay := s.prefs.AGBillingAnchorDay
 	enabled := s.prefs.AGOfficialEnabled
+	extStore := s.agExternalSources
+	runProcDiscovery := strings.TrimSpace(customBrain) == "" &&
+		extStore != nil &&
+		(s.agLastProcDiscoveryAt.IsZero() || now.Sub(s.agLastProcDiscoveryAt) >= 15*time.Second)
+	if runProcDiscovery {
+		s.agLastProcDiscoveryAt = now
+	}
 	s.agRefreshing = true
 	s.mu.Unlock()
 	s.notify()
 
-	now := time.Now()
+	if runProcDiscovery {
+		addedFromProcs := false
+		for _, p := range procs {
+			if p.Name == "agy CLI" && strings.TrimSpace(p.IsolatedDataRoot) != "" {
+				lbl := p.IsolatedSourceLabel
+				if lbl == "" {
+					lbl, _ = core.InferAGSourceLabelAndDiscoverer(p.IsolatedDataRoot)
+				}
+				if entry := extStore.RegisterDiscovered(p.IsolatedDataRoot, lbl, "agy-process", now); entry != nil {
+					addedFromProcs = true
+				}
+			}
+		}
+		if addedFromProcs {
+			s.mu.Lock()
+			s.ensureAGLocked()
+			ctx := s.ctx
+			s.mu.Unlock()
+			if ctx != nil {
+				go s.startAGWatchers()
+			}
+		}
+	}
+
+	s.mu.Lock()
+	idx := s.agIndex
+	topoStore := s.agTopologyStore
+	estimator := s.agQuotaEstimator
+	detector := s.agRunningDetector
+	inst := s.agBridgeInstallerLocked()
+	credScopePath := s.agCredScopePathLocked()
+	appStoragePath := s.agAppStoragePathLocked()
+	var enabledExt []core.AGExternalSourceEntry
+	if strings.TrimSpace(customBrain) == "" && s.agExternalSources != nil {
+		enabledExt = s.agExternalSources.EnabledEntries()
+	}
+	s.mu.Unlock()
+
 	bridgeStatus := inst.Status()
 	cliPath := platform.LocateAgyBinary(customCLI)
-	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
-	procs := platform.ListAntigravityProcesses()
-	runningAgents := detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLIDir, now)
+	official, local, execState, runningAgents, sessionActivities, calWeekGem, hasCalWeekGem, weeklyEst, activeEmail, isFiltered, mismatchEmail := s.computeAGReports(
+		now, idx, topoStore, detector, estimator, procs, enabledExt, customBrain, customCLIDir, inst.SnapshotPath(), credScopePath, appStoragePath, billingDay,
+	)
 
 	s.mu.Lock()
 	s.agBridge = bridgeStatus
 	s.agCLIPath = cliPath
 	s.agOfficial = official
+	s.agSnapshotMismatchEmail = mismatchEmail
 	s.agLocal = local
 	s.agExecution = execState
 	s.agWeeklyEstimate = weeklyEst
@@ -600,6 +944,9 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	s.syncAGFullWeekBasisLocked(official, local, weeklyEst, activeEmail)
 	s.agProcs = procs
 	s.agRunningAgents = runningAgents
+	s.agSessionActivities = sessionActivities
+	s.agCalWeekGeminiCostUSD = calWeekGem
+	s.agHasCalWeekGeminiCost = hasCalWeekGem
 	s.agRefreshing = false
 	if official.AgentState == "authenticating" && len(official.Buckets) == 0 {
 		hasKnownAccount := strings.TrimSpace(official.Email) != "" || strings.TrimSpace(s.agActiveEmail) != ""
@@ -677,13 +1024,43 @@ func (s *Store) RefreshAntigravity(forceSync bool) {
 	} else {
 		alertKey = ""
 	}
+
+	routingItems, updatedSentAt := core.EvaluateAGRoutingAlerts(
+		local.HardRoutingAlertCandidates,
+		s.prefs.AGEnableRoutingAlerts(),
+		s.prefs.AGRoutingAlertsEnabledAt,
+		s.pstate.AGRoutingSentAt,
+		now,
+	)
+	if !agSentAtMapsEqual(s.pstate.AGRoutingSentAt, updatedSentAt) {
+		s.pstate.AGRoutingSentAt = updatedSentAt
+		s.savePersistedStateLocked()
+	}
+	toastFn := s.notifyToastFn
 	s.mu.Unlock()
 	s.notify()
 
 	if alertKey != "" {
 		go func(t, b string) {
-			_ = mygo.NewNotification(mygo.NotificationOptions{Title: t, Body: b}).Show()
+			if toastFn != nil {
+				toastFn(t, b)
+			} else {
+				_ = mygo.NewNotification(mygo.NotificationOptions{Title: t, Body: b}).Show()
+			}
 		}(alertTitle, alertBody)
+	}
+	for _, ri := range routingItems {
+		title, body := ri.TitleEn, ri.BodyEn
+		if zh {
+			title, body = ri.TitleZh, ri.BodyZh
+		}
+		go func(t, b string) {
+			if toastFn != nil {
+				toastFn(t, b)
+			} else {
+				_ = mygo.NewNotification(mygo.NotificationOptions{Title: t, Body: b}).Show()
+			}
+		}(title, body)
 	}
 
 	if !enabled || cliPath == "" {
@@ -781,7 +1158,7 @@ func (s *Store) syncAntigravityOfficial(force, userInitiated bool) {
 		wkTok := s.agLocal.Week.TotalTokens()
 		s.agLastSyncedTokens = &wkTok
 	case AGSyncAuthRequired:
-		hasKnownAccount := s.agOfficial.HasSnapshot() && strings.TrimSpace(s.agOfficial.Email) != ""
+		hasKnownAccount := s.agOfficial.HasSnapshot() && len(s.agOfficial.Buckets) > 0 && strings.TrimSpace(s.agOfficial.Email) != ""
 		if hasKnownAccount && s.agConsecutiveAuthRequired == 0 && !userInitiated {
 			// Guard against single-shot proxy/wake glitches on a known account: confirm once in 15s.
 			s.agConsecutiveAuthRequired = 1
@@ -931,24 +1308,34 @@ func (s *Store) ForceQuitAntigravityProcess(task platform.ClaudeTask) {
 // RefreshAntigravityLocal performs a lightweight local-only refresh (transcript index + snapshot file + processes)
 // without triggering background CLI sync, used while the popover panel is open.
 func (s *Store) RefreshAntigravityLocal() {
+	now := time.Now()
+	procs := platform.ListAntigravityProcesses()
+
 	s.mu.Lock()
 	s.ensureAGLocked()
 	idx := s.agIndex
+	topoStore := s.agTopologyStore
 	estimator := s.agQuotaEstimator
 	detector := s.agRunningDetector
 	inst := s.agBridgeInstallerLocked()
+	credScopePath := s.agCredScopePathLocked()
+	appStoragePath := s.agAppStoragePathLocked()
 	customBrain := s.prefs.AGBrainDir
 	customCLIDir := s.prefs.AGCLIConfigDir
 	billingDay := s.prefs.AGBillingAnchorDay
+	var enabledExt []core.AGExternalSourceEntry
+	if strings.TrimSpace(customBrain) == "" && s.agExternalSources != nil {
+		enabledExt = s.agExternalSources.EnabledEntries()
+	}
 	s.mu.Unlock()
 
-	now := time.Now()
-	official, local, execState, weeklyEst, activeEmail, isFiltered := s.computeAGReports(now, idx, estimator, inst.SnapshotPath(), billingDay)
-	procs := platform.ListAntigravityProcesses()
-	runningAgents := detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLIDir, now)
+	official, local, execState, runningAgents, sessionActivities, calWeekGem, hasCalWeekGem, weeklyEst, activeEmail, isFiltered, mismatchEmail := s.computeAGReports(
+		now, idx, topoStore, detector, estimator, procs, enabledExt, customBrain, customCLIDir, inst.SnapshotPath(), credScopePath, appStoragePath, billingDay,
+	)
 
 	s.mu.Lock()
 	s.agOfficial = official
+	s.agSnapshotMismatchEmail = mismatchEmail
 	s.agLocal = local
 	s.agExecution = execState
 	s.agWeeklyEstimate = weeklyEst
@@ -956,8 +1343,247 @@ func (s *Store) RefreshAntigravityLocal() {
 	s.syncAGFullWeekBasisLocked(official, local, weeklyEst, activeEmail)
 	s.agProcs = procs
 	s.agRunningAgents = runningAgents
+	s.agSessionActivities = sessionActivities
+	s.agCalWeekGeminiCostUSD = calWeekGem
+	s.agHasCalWeekGeminiCost = hasCalWeekGem
 	s.mu.Unlock()
 	s.notify()
+}
+
+func agSentAtMapsEqual(a, b map[string]float64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) ScanAGExternalSourcesNow() {
+	go func() {
+		s.mu.Lock()
+		if s.agIsScanningExt {
+			s.mu.Unlock()
+			return
+		}
+		s.ensureAGLocked()
+		s.agIsScanningExt = true
+		s.agExtScanFeedback = ""
+		s.agExtScanFeedbackErr = false
+		customCLI := s.prefs.AGCLIConfigDir
+		extStore := s.agExternalSources
+		zh := s.prefs.IsChinese()
+		s.mu.Unlock()
+		s.notify()
+
+		now := time.Now()
+		procs := platform.ListAntigravityProcesses()
+		excluded := platform.AGDefaultExcludedRoots(customCLI)
+		known := core.DiscoverKnownAGSources(platform.HomeDir(), excluded)
+
+		addedCount := 0
+		for _, p := range procs {
+			if p.Name == "agy CLI" && strings.TrimSpace(p.IsolatedDataRoot) != "" {
+				lbl := p.IsolatedSourceLabel
+				if lbl == "" {
+					lbl, _ = core.InferAGSourceLabelAndDiscoverer(p.IsolatedDataRoot)
+				}
+				if extStore.RegisterDiscovered(p.IsolatedDataRoot, lbl, "agy-process", now) != nil {
+					addedCount++
+				}
+			}
+		}
+		for _, cand := range known {
+			if extStore.RegisterDiscovered(cand.RootPath, cand.Label, cand.DiscoveredBy, now) != nil {
+				addedCount++
+			}
+		}
+
+		ignoredCnt := extStore.IgnoredCount()
+		var fb string
+		if addedCount > 0 {
+			if zh {
+				fb = fmt.Sprintf("已自动加入 %d 个外部工具数据目录，可在下方单独关闭或移除。", addedCount)
+			} else {
+				fb = fmt.Sprintf("Added %d external data directory(s). Disable or remove individually below.", addedCount)
+			}
+		} else if ignoredCnt > 0 {
+			if zh {
+				fb = fmt.Sprintf("暂未发现新的第三方目录（已移除的 %d 处目录需通过「添加目录…」重新加入）。", ignoredCnt)
+			} else {
+				fb = fmt.Sprintf("No new folders found (%d previously removed path(s) require Add folder… to restore).", ignoredCnt)
+			}
+		} else {
+			if zh {
+				fb = "暂未发现新的第三方数据目录。不确定路径时，可先在外部工具里发起一次对话，再点击此处重扫。"
+			} else {
+				fb = "No new external directories found. Tip: start a conversation in your external tool first, then scan again."
+			}
+		}
+
+		s.mu.Lock()
+		s.agIsScanningExt = false
+		s.agExtScanFeedback = fb
+		s.agExtScanFeedbackErr = false
+		s.ensureAGLocked()
+		s.mu.Unlock()
+		if addedCount > 0 {
+			go s.startAGWatchers()
+			s.RefreshAntigravityLocal()
+		} else {
+			s.notify()
+		}
+	}()
+}
+
+func (s *Store) InspectAGManualDirectory(rawPath string) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		s.agIsInspectingManual = true
+		s.agManualPickedPath = rawPath
+		s.agManualInspection = nil
+		s.agExtScanFeedback = ""
+		s.agExtScanFeedbackErr = false
+		customCLI := s.prefs.AGCLIConfigDir
+		s.mu.Unlock()
+		s.notify()
+
+		res := core.InspectAGDirectory(rawPath, platform.AGDefaultExcludedRoots(customCLI))
+
+		s.mu.Lock()
+		s.agIsInspectingManual = false
+		s.agManualInspection = &res
+		s.mu.Unlock()
+		s.notify()
+	}()
+}
+
+func (s *Store) ClearAGManualInspection() {
+	s.mu.Lock()
+	s.agIsInspectingManual = false
+	s.agManualPickedPath = ""
+	s.agManualInspection = nil
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *Store) AddAGManualExternalSource(rootPath, label string, includeInCal bool) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		extStore := s.agExternalSources
+		zh := s.prefs.IsChinese()
+		s.mu.Unlock()
+
+		outcome, entry, err := extStore.AddOrUpdateManual(rootPath, label, includeInCal, time.Now())
+		s.mu.Lock()
+		switch outcome {
+		case core.AGManualSourceAdded:
+			s.agIsInspectingManual = false
+			s.agManualPickedPath = ""
+			s.agManualInspection = nil
+			s.agExtScanFeedbackErr = false
+			if zh {
+				s.agExtScanFeedback = fmt.Sprintf("已添加「%s」并纳入本地统计。", entry.Label)
+			} else {
+				s.agExtScanFeedback = fmt.Sprintf("Added %q to local usage tracking.", entry.Label)
+			}
+			s.ensureAGLocked()
+		case core.AGManualSourceReactivated:
+			s.agIsInspectingManual = false
+			s.agManualPickedPath = ""
+			s.agManualInspection = nil
+			s.agExtScanFeedbackErr = false
+			if zh {
+				s.agExtScanFeedback = fmt.Sprintf("已更新并重新启用「%s」。", entry.Label)
+			} else {
+				s.agExtScanFeedback = fmt.Sprintf("Updated and re-enabled %q.", entry.Label)
+			}
+			s.ensureAGLocked()
+		default:
+			s.agExtScanFeedbackErr = true
+			if err != nil {
+				s.agExtScanFeedback = err.Error()
+			} else if zh {
+				s.agExtScanFeedback = "无法添加该目录。"
+			} else {
+				s.agExtScanFeedback = "Could not add directory."
+			}
+		}
+		s.mu.Unlock()
+		if outcome != core.AGManualSourceRejected {
+			go s.startAGWatchers()
+			s.RefreshAntigravityLocal()
+		} else {
+			s.notify()
+		}
+	}()
+}
+
+func (s *Store) SetAGExternalSourceEnabled(id string, on bool) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		changed := s.agExternalSources.SetEnabled(id, on, time.Now())
+		if changed {
+			s.ensureAGLocked()
+		}
+		s.mu.Unlock()
+		if changed {
+			go s.startAGWatchers()
+			s.RefreshAntigravityLocal()
+		}
+	}()
+}
+
+func (s *Store) RenameAGExternalSource(id, label string) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		changed := s.agExternalSources.Rename(id, label, time.Now())
+		if changed {
+			s.ensureAGLocked()
+		}
+		s.mu.Unlock()
+		if changed {
+			s.RefreshAntigravityLocal()
+		}
+	}()
+}
+
+func (s *Store) SetAGExternalSourceCalibration(id string, include bool) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		changed := s.agExternalSources.SetIncludeInCalibration(id, include, time.Now())
+		if changed {
+			s.ensureAGLocked()
+		}
+		s.mu.Unlock()
+		if changed {
+			s.RefreshAntigravityLocal()
+		}
+	}()
+}
+
+func (s *Store) RemoveAGExternalSource(id string) {
+	go func() {
+		s.mu.Lock()
+		s.ensureAGLocked()
+		changed := s.agExternalSources.Remove(id, true, time.Now())
+		if changed {
+			s.ensureAGLocked()
+		}
+		s.mu.Unlock()
+		if changed {
+			go s.startAGWatchers()
+			s.RefreshAntigravityLocal()
+		}
+	}()
 }
 
 func (s *Store) SetAGExecutionForTest(exec core.AGExecutionState) {

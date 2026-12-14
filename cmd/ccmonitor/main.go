@@ -468,6 +468,21 @@ func (a *application) chooseAGBrainDir() {
 	}()
 }
 
+func (a *application) chooseAGExternalDir() {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Title:           "选择外部工具 Antigravity 数据目录",
+			DefaultPath:     platform.HomeDir(),
+			Directory:       true,
+			ShowHiddenFiles: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		a.store.InspectAGManualDirectory(paths[0])
+	}()
+}
+
 func (a *application) chooseAgyBinary() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -519,6 +534,7 @@ func (a *application) ready() {
 		ChooseClaudeDir:    a.chooseClaudeDir,
 		ChooseDir:          a.chooseDataDir,
 		ChooseAGBrainDir:   a.chooseAGBrainDir,
+		ChooseAGExternalDir: a.chooseAGExternalDir,
 		ChooseAgyBinary:    a.chooseAgyBinary,
 		ToggleFloatingPill: a.setFloatingPill,
 		SetPillAlwaysOnTop: a.setPillAlwaysOnTop,

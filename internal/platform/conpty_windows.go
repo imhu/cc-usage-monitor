@@ -282,6 +282,13 @@ func buildConPTYEnvBlock() ([]uint16, error) {
 			continue
 		}
 		if upperKey == "TERM" {
+			val := ""
+			if eq := strings.IndexByte(kv, '='); eq >= 0 {
+				val = strings.TrimSpace(kv[eq+1:])
+			}
+			if val == "" || strings.EqualFold(val, "dumb") {
+				continue
+			}
 			hasTerm = true
 		}
 		env = append(env, kv)

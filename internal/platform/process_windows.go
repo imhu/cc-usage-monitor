@@ -11,16 +11,20 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"ccmonitor/internal/core"
 )
 
 type ClaudeTask struct {
-	PID       uint32
-	PIDs      []uint32
-	CreatedAt int64
-	Detached  bool
-	Name      string
-	Detail    string
-	Bytes     uint64
+	PID                 uint32
+	PIDs                []uint32
+	CreatedAt           int64
+	Detached            bool
+	Name                string
+	Detail              string
+	Bytes               uint64
+	IsolatedDataRoot    string
+	IsolatedSourceLabel string
 }
 
 type procEntry struct {
@@ -133,6 +137,69 @@ func collectDescendantPIDs(roots []uint32, entries []procEntry) map[uint32]bool 
 	return visited
 }
 
+func processCommandLine(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+
+	const processCommandLineInfo = 60
+	var needed uint32
+	_ = windows.NtQueryInformationProcess(h, processCommandLineInfo, nil, 0, &needed)
+	if needed == 0 || needed > 65536 {
+		needed = 8192
+	}
+	buf := make([]byte, needed)
+	if err := windows.NtQueryInformationProcess(h, processCommandLineInfo, unsafe.Pointer(&buf[0]), uint32(len(buf)), &needed); err != nil {
+		if needed > uint32(len(buf)) && needed <= 1<<20 {
+			buf = make([]byte, needed)
+			if err2 := windows.NtQueryInformationProcess(h, processCommandLineInfo, unsafe.Pointer(&buf[0]), uint32(len(buf)), &needed); err2 != nil {
+				return ""
+			}
+		} else {
+			return ""
+		}
+	}
+	if len(buf) < int(unsafe.Sizeof(windows.NTUnicodeString{})) {
+		return ""
+	}
+	us := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0]))
+	if us.Length == 0 || us.Buffer == nil {
+		return ""
+	}
+	base := uintptr(unsafe.Pointer(&buf[0]))
+	ptr := uintptr(unsafe.Pointer(us.Buffer))
+	if ptr < base || ptr+uintptr(us.Length) > base+uintptr(len(buf)) {
+		return ""
+	}
+	u16 := unsafe.Slice(us.Buffer, int(us.Length)/2)
+	return windows.UTF16ToString(u16)
+}
+
+func splitWin32CommandLine(cmdLine string) []string {
+	cmdLine = strings.TrimSpace(cmdLine)
+	if cmdLine == "" {
+		return nil
+	}
+	p, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return nil
+	}
+	var argc int32
+	argv, err := windows.CommandLineToArgv(p, &argc)
+	if err != nil || argv == nil || argc <= 0 {
+		return nil
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(argv)))
+	lim := min(int(argc), 1024)
+	args := make([]string, 0, lim)
+	for i := 0; i < lim; i++ {
+		args = append(args, windows.UTF16PtrToString(&argv[i][0]))
+	}
+	return args
+}
+
 func processImagePath(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
@@ -233,14 +300,32 @@ func ListAntigravityProcesses() []ClaudeTask {
 				})
 			}
 		case "agy.exe":
+			argv := splitWin32CommandLine(processCommandLine(pid))
+			isSilentSync := false
+			for _, a := range argv {
+				if strings.Contains(a, "agy-silent-sync-") {
+					isSilentSync = true
+					break
+				}
+			}
+			if isSilentSync {
+				continue
+			}
+			var isoRoot, isoLabel string
+			if disc := core.ParseAGAgyArguments(argv, HomeDir(), AGDefaultExcludedRoots("")); disc != nil {
+				isoRoot = disc.RootPath
+				isoLabel = disc.Label
+			}
 			tasks = append(tasks, ClaudeTask{
-				PID:       pid,
-				PIDs:      []uint32{pid},
-				CreatedAt: processCreationTime(pid),
-				Detached:  !alivePIDs[e.ppid],
-				Name:      "agy CLI",
-				Detail:    fmt.Sprintf("PID %d", pid),
-				Bytes:     processMemory(pid),
+				PID:                 pid,
+				PIDs:                []uint32{pid},
+				CreatedAt:           processCreationTime(pid),
+				Detached:            !alivePIDs[e.ppid],
+				Name:                "agy CLI",
+				Detail:              fmt.Sprintf("PID %d", pid),
+				Bytes:               processMemory(pid),
+				IsolatedDataRoot:    isoRoot,
+				IsolatedSourceLabel: isoLabel,
 			})
 		}
 	}

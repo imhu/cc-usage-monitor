@@ -1,0 +1,325 @@
+{
+  "version": 1,
+  "dedupeCases": [
+    {
+      "name": "non-empty-parent-beats-empty-parent",
+      "dbs": [
+        [
+          { "conversationId": "c1", "parentConversationId": "", "agentName": "helper", "nestingDepth": 0 }
+        ],
+        [
+          { "conversationId": " c1 ", "parentConversationId": " p1 ", "agentName": "", "nestingDepth": 1 }
+        ]
+      ],
+      "expected": {
+        "c1": { "parentConversationId": "p1", "agentName": "", "nestingDepth": 1 }
+      }
+    },
+    {
+      "name": "non-empty-agent-name-beats-empty-when-both-have-parent",
+      "dbs": [
+        [
+          { "conversationId": "c2", "parentConversationId": "p1", "agentName": "", "nestingDepth": 2 }
+        ],
+        [
+          { "conversationId": "c2", "parentConversationId": "p1", "agentName": "browser", "nestingDepth": 1 }
+        ]
+      ],
+      "expected": {
+        "c2": { "parentConversationId": "p1", "agentName": "browser", "nestingDepth": 1 }
+      }
+    },
+    {
+      "name": "higher-depth-beats-lower-when-parent-and-agent-present",
+      "dbs": [
+        [
+          { "conversationId": "c3", "parentConversationId": "p1", "agentName": "worker", "nestingDepth": 1 }
+        ],
+        [
+          { "conversationId": "c3", "parentConversationId": "p1", "agentName": "worker", "nestingDepth": 3 }
+        ]
+      ],
+      "expected": {
+        "c3": { "parentConversationId": "p1", "agentName": "worker", "nestingDepth": 3 }
+      }
+    },
+    {
+      "name": "earlier-db-wins-on-tie-and-normalizes-values",
+      "dbs": [
+        [
+          { "conversationId": "   ", "parentConversationId": "p0", "agentName": "x", "nestingDepth": 1 },
+          { "conversationId": "c4", "parentConversationId": "p-first", "agentName": "agent-first", "nestingDepth": -2 }
+        ],
+        [
+          { "conversationId": "c4", "parentConversationId": "p-second", "agentName": "agent-second", "nestingDepth": 0 }
+        ]
+      ],
+      "expected": {
+        "c4": { "parentConversationId": "p-first", "agentName": "agent-first", "nestingDepth": 0 }
+      }
+    }
+  ],
+  "resolveCases": [
+    {
+      "name": "ancestor-pruned-preserves-root",
+      "liveRows": [
+        { "conversationId": "B", "parentConversationId": "A", "agentName": "worker-b", "nestingDepth": 2 },
+        { "conversationId": "C", "parentConversationId": "B", "agentName": "worker-c", "nestingDepth": 3 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "A": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm" },
+        "B": { "parentConversationId": "A", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm" },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 3, "mode": "swarm" }
+      },
+      "expected": {
+        "A": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm", "isBuiltinSubagent": false },
+        "B": { "parentConversationId": "A", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm", "isBuiltinSubagent": false },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 3, "mode": "swarm", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "ancestor-reparented-recomputes-descendants",
+      "liveRows": [
+        { "conversationId": "R2", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "A", "parentConversationId": "R2", "agentName": "helper-a", "nestingDepth": 1 },
+        { "conversationId": "B", "parentConversationId": "A", "agentName": "helper-b", "nestingDepth": 2 },
+        { "conversationId": "C", "parentConversationId": "B", "agentName": "helper-c", "nestingDepth": 3 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "A": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm" },
+        "B": { "parentConversationId": "A", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm" },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 3, "mode": "swarm" }
+      },
+      "expected": {
+        "A": { "parentConversationId": "R2", "rootConversationId": "R2", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false },
+        "B": { "parentConversationId": "A", "rootConversationId": "R2", "nestingDepth": 2, "mode": "subagent", "isBuiltinSubagent": false },
+        "C": { "parentConversationId": "B", "rootConversationId": "R2", "nestingDepth": 3, "mode": "subagent", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "archived-swarm-reparented-ancestor-does-not-resurrect-swarm",
+      "liveRows": [
+        { "conversationId": "R2", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "B", "parentConversationId": "R2", "agentName": "helper-b", "nestingDepth": 1 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "B": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm" },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm" }
+      },
+      "expected": {
+        "B": { "parentConversationId": "R2", "rootConversationId": "R2", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false },
+        "C": { "parentConversationId": "B", "rootConversationId": "R2", "nestingDepth": 2, "mode": "subagent", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "builtin-browser-live-corrects-swarm",
+      "liveRows": [
+        { "conversationId": "root-sw", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "sw-b", "parentConversationId": "root-sw", "agentName": "browser", "nestingDepth": 1 }
+      ],
+      "swarmCoordinatorIds": ["root-sw"],
+      "persisted": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true }
+      }
+    },
+    {
+      "name": "archived-builtin-browser-survives-swarm-marker",
+      "liveRows": [
+        { "conversationId": "root-sw", "parentConversationId": "", "agentName": "", "nestingDepth": 0 }
+      ],
+      "swarmCoordinatorIds": ["root-sw"],
+      "persisted": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true }
+      },
+      "expected": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true }
+      }
+    },
+    {
+      "name": "swarm-marker-deleted-preserves-same-tree-swarm",
+      "liveRows": [
+        { "conversationId": "root-sw", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "sw-worker", "parentConversationId": "root-sw", "agentName": "editor-canvas", "nestingDepth": 1 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "sw-worker": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "sw-worker": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "teamwork-ancestor-pruned-preserves-teamwork",
+      "liveRows": [
+        { "conversationId": "root-tw", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "tw-impl", "parentConversationId": "tw-entry", "agentName": "worker-x", "nestingDepth": 2 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "tw-entry": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork" },
+        "tw-impl": { "parentConversationId": "tw-entry", "rootConversationId": "root-tw", "nestingDepth": 2, "mode": "teamwork" }
+      },
+      "expected": {
+        "tw-entry": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork", "isBuiltinSubagent": false },
+        "tw-impl": { "parentConversationId": "tw-entry", "rootConversationId": "root-tw", "nestingDepth": 2, "mode": "teamwork", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "live-parentless-corrupt-row-preserves-persisted-child",
+      "liveRows": [
+        { "conversationId": "child-1", "parentConversationId": "", "agentName": "", "nestingDepth": 0 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "child-1": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "child-1": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "root-teamwork-persists-and-solo-root-is-omitted-from-persisted",
+      "liveRows": [
+        { "conversationId": "tw-root", "parentConversationId": "", "agentName": "teamwork", "nestingDepth": 0 },
+        { "conversationId": "solo-root", "parentConversationId": "", "agentName": "", "nestingDepth": 0 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {},
+      "expected": {
+        "tw-root": { "rootConversationId": "tw-root", "nestingDepth": 0, "mode": "teamwork", "isBuiltinSubagent": false }
+      },
+      "expectedLiveOnly": {
+        "solo-root": { "rootConversationId": "solo-root", "nestingDepth": 0, "mode": "solo", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "cycle-and-16-hop-depth-limit-terminate",
+      "liveRows": [
+        { "conversationId": "cyc-a", "parentConversationId": "cyc-b", "agentName": "x", "nestingDepth": 1 },
+        { "conversationId": "cyc-b", "parentConversationId": "cyc-a", "agentName": "x", "nestingDepth": 1 },
+        { "conversationId": "n0", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "n1", "parentConversationId": "n0", "agentName": "w", "nestingDepth": 1 },
+        { "conversationId": "n2", "parentConversationId": "n1", "agentName": "w", "nestingDepth": 2 },
+        { "conversationId": "n3", "parentConversationId": "n2", "agentName": "w", "nestingDepth": 3 },
+        { "conversationId": "n4", "parentConversationId": "n3", "agentName": "w", "nestingDepth": 4 },
+        { "conversationId": "n5", "parentConversationId": "n4", "agentName": "w", "nestingDepth": 5 },
+        { "conversationId": "n6", "parentConversationId": "n5", "agentName": "w", "nestingDepth": 6 },
+        { "conversationId": "n7", "parentConversationId": "n6", "agentName": "w", "nestingDepth": 7 },
+        { "conversationId": "n8", "parentConversationId": "n7", "agentName": "w", "nestingDepth": 8 },
+        { "conversationId": "n9", "parentConversationId": "n8", "agentName": "w", "nestingDepth": 9 },
+        { "conversationId": "n10", "parentConversationId": "n9", "agentName": "w", "nestingDepth": 10 },
+        { "conversationId": "n11", "parentConversationId": "n10", "agentName": "w", "nestingDepth": 11 },
+        { "conversationId": "n12", "parentConversationId": "n11", "agentName": "w", "nestingDepth": 12 },
+        { "conversationId": "n13", "parentConversationId": "n12", "agentName": "w", "nestingDepth": 13 },
+        { "conversationId": "n14", "parentConversationId": "n13", "agentName": "w", "nestingDepth": 14 },
+        { "conversationId": "n15", "parentConversationId": "n14", "agentName": "w", "nestingDepth": 15 },
+        { "conversationId": "n16", "parentConversationId": "n15", "agentName": "w", "nestingDepth": 16 },
+        { "conversationId": "n17", "parentConversationId": "n16", "agentName": "w", "nestingDepth": 17 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {},
+      "expected": {
+        "cyc-a": { "parentConversationId": "cyc-b", "rootConversationId": "cyc-b", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false },
+        "cyc-b": { "parentConversationId": "cyc-a", "rootConversationId": "cyc-a", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false },
+        "n16": { "parentConversationId": "n15", "rootConversationId": "n0", "nestingDepth": 16, "mode": "subagent", "isBuiltinSubagent": false },
+        "n17": { "parentConversationId": "n16", "rootConversationId": "n1", "nestingDepth": 17, "mode": "subagent", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "intermediate-ancestor-reparented-same-root-invalidates-descendant-mode",
+      "liveRows": [
+        { "conversationId": "R", "parentConversationId": "", "agentName": "", "nestingDepth": 0 },
+        { "conversationId": "B", "parentConversationId": "R", "agentName": "helper-b", "nestingDepth": 1 },
+        { "conversationId": "C", "parentConversationId": "B", "agentName": "helper-c", "nestingDepth": 2 }
+      ],
+      "swarmCoordinatorIds": [],
+      "persisted": {
+        "T": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "teamwork" },
+        "B": { "parentConversationId": "T", "rootConversationId": "R", "nestingDepth": 2, "mode": "teamwork" },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 3, "mode": "teamwork" },
+        "D": { "parentConversationId": "C", "rootConversationId": "R", "nestingDepth": 4, "mode": "teamwork" }
+      },
+      "expected": {
+        "T": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "teamwork", "isBuiltinSubagent": false },
+        "B": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 2, "mode": "subagent", "isBuiltinSubagent": false },
+        "D": { "parentConversationId": "C", "rootConversationId": "R", "nestingDepth": 4, "mode": "subagent", "isBuiltinSubagent": false }
+      }
+    }
+  ],
+  "mirrorCases": [
+    {
+      "name": "mirror-fills-missing-entries",
+      "local": {},
+      "mirror": {
+        "sw-w": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "sw-w": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "mirror-enhances-plain-subagent-to-swarm-and-deeper-root",
+      "local": {
+        "C": { "parentConversationId": "B", "rootConversationId": "B", "nestingDepth": 1, "mode": "subagent" }
+      },
+      "mirror": {
+        "B": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm" },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm" }
+      },
+      "expected": {
+        "B": { "parentConversationId": "R", "rootConversationId": "R", "nestingDepth": 1, "mode": "swarm", "isBuiltinSubagent": false },
+        "C": { "parentConversationId": "B", "rootConversationId": "R", "nestingDepth": 2, "mode": "swarm", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "mirror-cannot-revert-local-builtin-subagent",
+      "local": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true }
+      },
+      "mirror": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "sw-b": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true }
+      }
+    },
+    {
+      "name": "mirror-cannot-reparent-local",
+      "local": {
+        "A": { "parentConversationId": "R2", "rootConversationId": "R2", "nestingDepth": 1, "mode": "subagent" }
+      },
+      "mirror": {
+        "A": { "parentConversationId": "R1", "rootConversationId": "R1", "nestingDepth": 1, "mode": "swarm" }
+      },
+      "expected": {
+        "A": { "parentConversationId": "R2", "rootConversationId": "R2", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": false }
+      }
+    },
+    {
+      "name": "mirror-builtin-and-teamwork-upgrades",
+      "local": {
+        "b1": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "swarm" },
+        "t1": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "subagent" },
+        "orphan": { "rootConversationId": "orphan", "nestingDepth": 0, "mode": "teamwork" }
+      },
+      "mirror": {
+        "b1": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true },
+        "t1": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork" },
+        "orphan": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork" }
+      },
+      "expected": {
+        "b1": { "parentConversationId": "root-sw", "rootConversationId": "root-sw", "nestingDepth": 1, "mode": "subagent", "isBuiltinSubagent": true },
+        "t1": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork", "isBuiltinSubagent": false },
+        "orphan": { "parentConversationId": "root-tw", "rootConversationId": "root-tw", "nestingDepth": 1, "mode": "teamwork", "isBuiltinSubagent": false }
+      }
+    }
+  ]
+}

@@ -3,11 +3,25 @@ package core
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
+type AGAggregateOptions struct {
+	Topology              map[string]AGTopologyNode
+	EvidenceByConv        map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence
+	SwitchSignalsByConv   map[string]map[AGTurnEvidenceKey]AGTurnSwitchSignal
+	EvidenceRevision      int
+	ConversationTitles    map[string]string
+	IncludeRoutingAnalysis bool
+}
+
 func AggregateAGUsage(records []AGTranscriptRecord, conversationCount int, now time.Time, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
-	return AggregateAGUsageWithWindows(records, conversationCount, now, nil, officialWeeklyReset, billingDay)
+	return AggregateAGUsageFull(records, conversationCount, now, nil, officialWeeklyReset, billingDay, AGAggregateOptions{})
+}
+
+func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount int, now time.Time, officialFiveHourReset, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
+	return AggregateAGUsageFull(records, conversationCount, now, officialFiveHourReset, officialWeeklyReset, billingDay, AGAggregateOptions{})
 }
 
 func advanceAGWeeklyReset(reset time.Time, now time.Time) time.Time {
@@ -27,7 +41,7 @@ func advanceAGWeeklyReset(reset time.Time, now time.Time) time.Time {
 	return candidate
 }
 
-func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount int, now time.Time, officialFiveHourReset, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
+func AggregateAGUsageFull(records []AGTranscriptRecord, conversationCount int, now time.Time, officialFiveHourReset, officialWeeklyReset *time.Time, billingDay int, opts AGAggregateOptions) AGLocalUsageReport {
 	loc := now.Location()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	var fiveHourStart time.Time
@@ -113,26 +127,43 @@ func AggregateAGUsageWithWindows(records []AGTranscriptRecord, conversationCount
 		}
 	}
 
+	var routingSummary *AGDashboardRoutingSummary
+	var sessionRoutingHealth map[string]AGSessionRoutingHealth
+	var hardRoutingCandidates []AGRoutingAlertCandidate
+	if opts.IncludeRoutingAnalysis {
+		routingSummary, sessionRoutingHealth, hardRoutingCandidates = analyzeAGAllSessionsRouting(
+			allValidRecs,
+			opts.EvidenceByConv,
+			opts.SwitchSignalsByConv,
+			opts.EvidenceRevision,
+			opts.ConversationTitles,
+			now,
+		)
+	}
+
 	return AGLocalUsageReport{
-		Today:              summarizeAGRecords(todayRecs),
-		FiveHour:           summarizeAGRecords(fiveHourRecs),
-		Week:               summarizeAGRecords(weekRecs),
-		Month:              summarizeAGRecords(monthRecs),
-		AllTime:            summarizeAGRecords(allValidRecs),
-		EarliestRecordDate: earliest,
-		WeekPeriod:         &weekPeriod,
-		MonthPeriod:        monthPeriod,
-		OutputSpeed:        EstimateAGOutputSpeed(records, now),
-		LatestContext:      latestContext,
-		ByModelMonth:       summarizeAGByModel(monthRecs),
-		ByModelWeek:        summarizeAGByModel(weekRecs),
-		ByModelToday:       summarizeAGByModel(todayRecs),
-		DailyTrend:         buildAGDailyTrend(records, now, 14),
-		ConversationCount:  conversationCount,
-		TotalRecords:       len(records),
-		UpdatedAt:          now,
-		Trailing7dCostUSD:  trailing7dSummary.EstimatedCostUSD,
-		Trailing7dTokens:   trailing7dSummary.TotalTokens(),
+		Today:                      summarizeAGRecords(todayRecs),
+		FiveHour:                   summarizeAGRecords(fiveHourRecs),
+		Week:                       summarizeAGRecords(weekRecs),
+		Month:                      summarizeAGRecords(monthRecs),
+		AllTime:                    summarizeAGRecords(allValidRecs),
+		EarliestRecordDate:         earliest,
+		WeekPeriod:                 &weekPeriod,
+		MonthPeriod:                monthPeriod,
+		OutputSpeed:                EstimateAGOutputSpeed(records, now),
+		LatestContext:              latestContext,
+		ByModelMonth:               summarizeAGByModelWithTopology(monthRecs, opts.Topology),
+		ByModelWeek:                summarizeAGByModelWithTopology(weekRecs, opts.Topology),
+		ByModelToday:               summarizeAGByModelWithTopology(todayRecs, opts.Topology),
+		DailyTrend:                 buildAGDailyTrend(records, now, 14),
+		ConversationCount:          conversationCount,
+		TotalRecords:               len(records),
+		UpdatedAt:                  now,
+		Trailing7dCostUSD:          trailing7dSummary.EstimatedCostUSD,
+		Trailing7dTokens:           trailing7dSummary.TotalTokens(),
+		RoutingSummary:             routingSummary,
+		SessionRoutingHealth:       sessionRoutingHealth,
+		HardRoutingAlertCandidates: hardRoutingCandidates,
 	}
 }
 
@@ -211,6 +242,10 @@ func ProjectAGMonth(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, t
 // ProjectAGWeek projects weekly spend using calibrated full-week capacity when available
 // (with remaining scaled by official remaining quota share), falling back to exact-elapsed run-rate.
 func ProjectAGWeek(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, calibratedFullCost float64, calibratedFullTokens int64, officialWeeklyUsed *float64, officialQuotaIsStale, officialWeeklyResetElapsed bool) *AGSpendProjection {
+	return ProjectAGWeekWithCalibrationSpend(summary, period, calibratedFullCost, calibratedFullTokens, officialWeeklyUsed, officialQuotaIsStale, officialWeeklyResetElapsed, nil)
+}
+
+func ProjectAGWeekWithCalibrationSpend(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, calibratedFullCost float64, calibratedFullTokens int64, officialWeeklyUsed *float64, officialQuotaIsStale, officialWeeklyResetElapsed bool, calibrationWeekGeminiCostUSD *float64) *AGSpendProjection {
 	safeTokens := func(raw float64) int64 {
 		if math.IsNaN(raw) || math.IsInf(raw, 0) {
 			return 0
@@ -221,18 +256,20 @@ func ProjectAGWeek(summary AGUsageWindowSummary, period *AGBillingPeriodInfo, ca
 
 	if isFinitePos(calibratedFullCost) {
 		fullTok := max(int64(0), calibratedFullTokens)
+		fallbackGemini := summary.GeminiCostUSD
+		if calibrationWeekGeminiCostUSD != nil {
+			fallbackGemini = *calibrationWeekGeminiCostUSD
+		}
 		var remaining float64
 		if officialWeeklyUsed != nil && !officialQuotaIsStale && !officialWeeklyResetElapsed {
 			u := *officialWeeklyUsed
 			if !math.IsNaN(u) && !math.IsInf(u, 0) && u >= 0.0 && u <= 1.0 {
 				remaining = math.Max(0.0, (1.0-u)*calibratedFullCost)
 			} else {
-				geminiSpent := math.Max(0.0, summary.GeminiCostUSD)
-				remaining = math.Max(0.0, calibratedFullCost-geminiSpent)
+				remaining = math.Max(0.0, calibratedFullCost-math.Max(0.0, fallbackGemini))
 			}
 		} else {
-			geminiSpent := math.Max(0.0, summary.GeminiCostUSD)
-			remaining = math.Max(0.0, calibratedFullCost-geminiSpent)
+			remaining = math.Max(0.0, calibratedFullCost-math.Max(0.0, fallbackGemini))
 		}
 		return &AGSpendProjection{
 			CostUSD:          calibratedFullCost,
@@ -690,6 +727,17 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 }
 
 func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
+	return summarizeAGByModelWithTopology(records, nil)
+}
+
+func summarizeAGByModelWithTopology(records []AGTranscriptRecord, topology map[string]AGTopologyNode) []AGModelUsageSummary {
+	type modeBucket struct {
+		tokens    int64
+		count     int
+		convs     map[string]bool
+		anyPriced bool
+		costUSD   float64
+	}
 	type acc struct {
 		uncached   int64
 		cacheRead  int64
@@ -699,12 +747,13 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 		pricedAny  bool
 		costUSD    float64
 		savingsUSD float64
+		byMode     map[AGCollaborationMode]*modeBucket
 	}
 	grouped := map[string]*acc{}
 	for _, r := range records {
 		a := grouped[r.Model]
 		if a == nil {
-			a = &acc{}
+			a = &acc{byMode: map[AGCollaborationMode]*modeBucket{}}
 			grouped[r.Model] = a
 		}
 		a.uncached += r.InputTokens
@@ -714,10 +763,29 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 			a.thinking += r.ThinkingTokens
 		}
 		a.count++
+
+		mode := AGCollabSolo
+		if node, ok := topology[r.ConversationID]; ok && node.Mode.IsValid() {
+			mode = node.Mode
+		}
+		mb := a.byMode[mode]
+		if mb == nil {
+			mb = &modeBucket{convs: map[string]bool{}}
+			a.byMode[mode] = mb
+		}
+		mb.tokens += r.TotalTokens()
+		mb.count++
+		if r.ConversationID != "" {
+			mb.convs[r.ConversationID] = true
+		}
+
 		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
 			a.pricedAny = true
-			a.costUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			recCost := p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			a.costUSD += recCost
 			a.savingsUSD += p.CacheSavingsUSD(r.CacheReadTokens, r.InputTokens)
+			mb.anyPriced = true
+			mb.costUSD += recCost
 		}
 	}
 
@@ -730,6 +798,44 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 			costPtr = &c
 			savingsPtr = &s
 		}
+
+		useCostWeight := a.pricedAny && a.costUSD > 0
+		totalWeight := float64(max(int64(1), a.uncached+a.cacheRead+a.output))
+		if useCostWeight {
+			totalWeight = a.costUSD
+		}
+
+		breakdown := make([]AGModelSourceShare, 0, len(a.byMode))
+		for mode, mb := range a.byMode {
+			w := float64(mb.tokens)
+			if useCostWeight {
+				w = mb.costUSD
+			}
+			share := math.Max(0.0, math.Min(1.0, w/math.Max(1e-9, totalWeight)))
+			var mbCostPtr *float64
+			if mb.anyPriced {
+				v := mb.costUSD
+				mbCostPtr = &v
+			}
+			breakdown = append(breakdown, AGModelSourceShare{
+				Mode:              mode,
+				Share:             share,
+				Tokens:            mb.tokens,
+				RequestCount:      mb.count,
+				ConversationCount: len(mb.convs),
+				CostUSD:           mbCostPtr,
+			})
+		}
+		sort.Slice(breakdown, func(i, j int) bool {
+			if math.Abs(breakdown[i].Share-breakdown[j].Share) > 1e-6 {
+				return breakdown[i].Share > breakdown[j].Share
+			}
+			if breakdown[i].Tokens != breakdown[j].Tokens {
+				return breakdown[i].Tokens > breakdown[j].Tokens
+			}
+			return string(breakdown[i].Mode) < string(breakdown[j].Mode)
+		})
+
 		out = append(out, AGModelUsageSummary{
 			Model:               model,
 			DisplayName:         AGModelDisplayName(model),
@@ -740,10 +846,196 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 			RequestCount:        a.count,
 			EstimatedCostUSD:    costPtr,
 			CacheSavingsUSD:     savingsPtr,
+			SourceBreakdown:     breakdown,
 		})
 	}
 
 	sortAGModelSummaries(out)
+	return out
+}
+
+// BuildAGSessionActivities summarizes per-conversation latest model, today spend/turns,
+// context size, tool activity, subagent model drift, and routing health.
+func BuildAGSessionActivities(
+	records []AGTranscriptRecord,
+	topology map[string]AGTopologyNode,
+	toolActivity map[string]AGConversationToolActivity,
+	routingHealth map[string]AGSessionRoutingHealth,
+	now time.Time,
+) map[string]AGSessionActivitySnapshot {
+	loc := now.Location()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+
+	type convAcc struct {
+		lastResponseAt      *time.Time
+		latestModel         string
+		latestContextTokens int64
+		todayCostUSD        float64
+		todayRequestCount   int
+		modelTokens         map[string]int64
+	}
+	byConv := map[string]*convAcc{}
+
+	for _, r := range records {
+		if r.ConversationID == "" || r.Timestamp.After(now) {
+			continue
+		}
+		acc := byConv[r.ConversationID]
+		if acc == nil {
+			acc = &convAcc{modelTokens: map[string]int64{}}
+			byConv[r.ConversationID] = acc
+		}
+		if acc.lastResponseAt == nil || !r.Timestamp.Before(*acc.lastResponseAt) {
+			t := r.Timestamp
+			acc.lastResponseAt = &t
+			acc.latestContextTokens = r.TotalInputTokens()
+			if strings.TrimSpace(r.Model) != "" && !strings.EqualFold(strings.TrimSpace(r.Model), "unknown") {
+				acc.latestModel = r.Model
+			}
+		}
+		if !r.Timestamp.Before(todayStart) {
+			acc.todayRequestCount++
+			if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+				acc.todayCostUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
+			}
+		}
+		acc.modelTokens[r.Model] += max(int64(1), r.TotalTokens())
+	}
+
+	type rootGroup struct {
+		childIDs    map[string]bool
+		modeTokens  map[AGCollaborationMode]int64
+		modelTokens map[string]int64
+	}
+	childrenByRoot := map[string]*rootGroup{}
+	for cid, node := range topology {
+		if node.RootConversationID == "" || node.RootConversationID == cid {
+			continue
+		}
+		childAcc, ok := byConv[cid]
+		if !ok {
+			continue
+		}
+		grp := childrenByRoot[node.RootConversationID]
+		if grp == nil {
+			grp = &rootGroup{
+				childIDs:    map[string]bool{},
+				modeTokens:  map[AGCollaborationMode]int64{},
+				modelTokens: map[string]int64{},
+			}
+			childrenByRoot[node.RootConversationID] = grp
+		}
+		grp.childIDs[cid] = true
+		var childTotal int64
+		for m, tk := range childAcc.modelTokens {
+			childTotal += tk
+			grp.modelTokens[m] += tk
+		}
+		grp.modeTokens[node.Mode] += max(int64(1), childTotal)
+	}
+
+	allIDs := map[string]bool{}
+	for cid := range byConv {
+		allIDs[cid] = true
+	}
+	for cid := range toolActivity {
+		allIDs[cid] = true
+	}
+	for cid := range childrenByRoot {
+		allIDs[cid] = true
+	}
+
+	maxModelByTokens := func(m map[string]int64) string {
+		bestM := ""
+		var bestT int64 = -1
+		for k, v := range m {
+			if v > bestT || (v == bestT && k < bestM) {
+				bestM = k
+				bestT = v
+			}
+		}
+		return bestM
+	}
+
+	out := make(map[string]AGSessionActivitySnapshot, len(allIDs))
+	for cid := range allIDs {
+		acc := byConv[cid]
+		tools, hasTools := toolActivity[cid]
+		var latestModel string
+		var latestCtx int64
+		var lastResp *time.Time
+		var todayCost float64
+		var todayReqs int
+		if acc != nil {
+			latestModel = acc.latestModel
+			latestCtx = acc.latestContextTokens
+			lastResp = acc.lastResponseAt
+			todayCost = acc.todayCostUSD
+			todayReqs = acc.todayRequestCount
+		}
+		if lastResp == nil && hasTools {
+			lastResp = tools.LatestToolAt
+		}
+		parentPrimary := latestModel
+		if parentPrimary == "" && acc != nil {
+			parentPrimary = maxModelByTokens(acc.modelTokens)
+		}
+
+		var childSummary *AGChildModelDriftSummary
+		if grp := childrenByRoot[cid]; grp != nil && len(grp.childIDs) > 0 {
+			if topChildModel := maxModelByTokens(grp.modelTokens); topChildModel != "" {
+				topMode := AGCollabSubagent
+				var bestModeTok int64 = -1
+				for md, tk := range grp.modeTokens {
+					if tk > bestModeTok || (tk == bestModeTok && string(md) < string(topMode)) {
+						topMode = md
+						bestModeTok = tk
+					}
+				}
+				hasDrift := false
+				if parentPrimary != "" && !strings.EqualFold(strings.TrimSpace(parentPrimary), "unknown") {
+					hasDrift = NormalizeAGPricingKey(parentPrimary) != NormalizeAGPricingKey(topChildModel)
+				}
+				childSummary = &AGChildModelDriftSummary{
+					Mode:                         topMode,
+					ChildCount:                   len(grp.childIDs),
+					ChildPrimaryModel:            topChildModel,
+					ChildPrimaryModelDisplayName: AGModelDisplayName(topChildModel),
+					HasModelDrift:                hasDrift,
+				}
+			}
+		}
+
+		var rhPtr *AGSessionRoutingHealth
+		if rh, ok := routingHealth[cid]; ok {
+			cp := rh
+			rhPtr = &cp
+		}
+
+		latestDisplay := ""
+		if latestModel != "" {
+			latestDisplay = AGModelDisplayName(latestModel)
+		}
+		snap := AGSessionActivitySnapshot{
+			ConversationID:      cid,
+			LatestModel:         latestModel,
+			LatestModelDisplay:  latestDisplay,
+			LatestContextTokens: latestCtx,
+			LastResponseAt:      lastResp,
+			TodayCostUSD:        todayCost,
+			TodayRequestCount:   todayReqs,
+			ChildSummary:        childSummary,
+			RoutingHealth:       rhPtr,
+		}
+		if hasTools {
+			snap.LatestToolName = tools.LatestToolName
+			snap.LatestToolAt = tools.LatestToolAt
+			snap.Recent1hEditCount = tools.Recent1hEditCount
+			snap.Recent1hCommandCount = tools.Recent1hCommandCount
+			snap.Recent1hReadCount = tools.Recent1hReadCount
+		}
+		out[cid] = snap
+	}
 	return out
 }
 

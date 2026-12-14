@@ -196,6 +196,13 @@ func ClassifyAGAuthProbeFailure(logText string, sawAuthTimeout bool) AGSyncResul
 		return AGSyncResult{Kind: AGSyncFailed, ErrorMsg: "后台登录态校验超时（本地凭证仍在），稍后将自动重试"}
 	}
 
+	hasNotLoggedIn := strings.Contains(lower, "you are not logged into antigravity") ||
+		strings.Contains(lower, "starting oauth authentication flow") ||
+		strings.Contains(lower, "consumeroauth: starting oauth flow")
+	if hasNotLoggedIn {
+		return AGSyncResult{Kind: AGSyncAuthRequired}
+	}
+
 	if sawAuthTimeout {
 		return AGSyncResult{Kind: AGSyncAuthRequired}
 	}

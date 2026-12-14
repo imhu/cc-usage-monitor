@@ -71,6 +71,15 @@ func (s AGUsageWindowSummary) HasUnpricedModels() bool {
 	return len(s.UnpricedModels) > 0
 }
 
+type AGModelSourceShare struct {
+	Mode              AGCollaborationMode
+	Share             float64
+	Tokens            int64
+	RequestCount      int
+	ConversationCount int
+	CostUSD           *float64
+}
+
 type AGModelUsageSummary struct {
 	Model               string
 	DisplayName         string
@@ -81,6 +90,16 @@ type AGModelUsageSummary struct {
 	RequestCount        int
 	EstimatedCostUSD    *float64
 	CacheSavingsUSD     *float64
+	SourceBreakdown     []AGModelSourceShare
+}
+
+func (m AGModelUsageSummary) HasNonSoloSources() bool {
+	for _, s := range m.SourceBreakdown {
+		if s.Mode != AGCollabSolo {
+			return true
+		}
+	}
+	return false
 }
 
 func (m AGModelUsageSummary) TotalInputTokens() int64 {
@@ -176,26 +195,163 @@ type AGContextEstimate struct {
 	Timestamp         time.Time
 }
 
+type AGToolCallEvent struct {
+	Timestamp time.Time
+	Name      string
+}
+
+type AGConversationToolActivity struct {
+	LatestToolName       string
+	LatestToolAt         *time.Time
+	Recent1hEditCount    int
+	Recent1hCommandCount int
+	Recent1hReadCount    int
+}
+
+type AGChildModelDriftSummary struct {
+	Mode                         AGCollaborationMode
+	ChildCount                   int
+	ChildPrimaryModel            string
+	ChildPrimaryModelDisplayName string
+	HasModelDrift                bool
+}
+
+type AGRoutingEventSeverity string
+
+const (
+	AGRoutingSeverityHard      AGRoutingEventSeverity = "hard"
+	AGRoutingSeveritySuspected AGRoutingEventSeverity = "suspected"
+	AGRoutingSeveritySwitch    AGRoutingEventSeverity = "switch"
+)
+
+func (s AGRoutingEventSeverity) priority() int {
+	switch s {
+	case AGRoutingSeverityHard:
+		return 3
+	case AGRoutingSeveritySuspected:
+		return 2
+	default:
+		return 1
+	}
+}
+
+type AGRoutingEventKind string
+
+const (
+	AGRoutingModelFieldMismatch    AGRoutingEventKind = "model_field_mismatch"
+	AGRoutingThinkingDropped       AGRoutingEventKind = "thinking_dropped"
+	AGRoutingTransientDowngradeDip AGRoutingEventKind = "transient_downgrade_dip"
+	AGRoutingTelemetryDrift        AGRoutingEventKind = "telemetry_drift"
+	AGRoutingModelSwitch           AGRoutingEventKind = "model_switch"
+)
+
+type AGRoutingEvent struct {
+	Severity          AGRoutingEventSeverity `json:"severity"`
+	Kind              AGRoutingEventKind     `json:"kind"`
+	TurnIndex         int                    `json:"turnIndex"`
+	AffectedTurns     []int                  `json:"affectedTurns"`
+	AnchorTimestampMs int64                  `json:"anchorTimestampMs"`
+	ModelKey          string                 `json:"modelKey"`
+	SummaryZh         string                 `json:"summaryZh"`
+	SummaryEn         string                 `json:"summaryEn"`
+	DetailZh          string                 `json:"detailZh,omitempty"`
+	DetailEn          string                 `json:"detailEn,omitempty"`
+	WithCacheCliff    *bool                  `json:"withCacheCliff,omitempty"`
+}
+
+type AGRoutingHealthStatus string
+
+const (
+	AGRoutingOK        AGRoutingHealthStatus = "ok"
+	AGRoutingSuspected AGRoutingHealthStatus = "suspected"
+	AGRoutingHard      AGRoutingHealthStatus = "hard"
+)
+
+type AGSessionRoutingHealth struct {
+	Status           AGRoutingHealthStatus `json:"status"`
+	HardCount        int                   `json:"hardCount"`
+	SuspectedCount   int                   `json:"suspectedCount"`
+	SwitchCount      int                   `json:"switchCount"`
+	LatestAnomaly    *AGRoutingEvent       `json:"latestAnomaly,omitempty"`
+	EvidenceRevision string                `json:"evidenceRevision"`
+}
+
+type AGDashboardRoutingSummary struct {
+	Status               AGRoutingHealthStatus `json:"status"`
+	HardCount            int                   `json:"hardCount"`
+	SuspectedCount       int                   `json:"suspectedCount"`
+	AffectedSessionCount int                   `json:"affectedSessionCount"`
+	LatestSessionID      string                `json:"latestSessionId,omitempty"`
+	LatestSessionTitle   string                `json:"latestSessionTitle,omitempty"`
+	LatestAnomaly        *AGRoutingEvent       `json:"latestAnomaly,omitempty"`
+}
+
+type AGRoutingAlertCandidate struct {
+	ConversationID string
+	Title          string
+	Event          AGRoutingEvent
+}
+
+type AGTurnSwitchSignal struct {
+	PrecededByUserInput     bool
+	HasEnterPlanMode        bool
+	HasExitPlanMode         bool
+	PrecededByEnterPlanMode bool
+	PrecededByExitPlanMode  bool
+}
+
+func (s AGTurnSwitchSignal) IsEmpty() bool {
+	return !s.PrecededByUserInput &&
+		!s.HasEnterPlanMode &&
+		!s.HasExitPlanMode &&
+		!s.PrecededByEnterPlanMode &&
+		!s.PrecededByExitPlanMode
+}
+
+type AGSessionActivitySnapshot struct {
+	ConversationID       string
+	LatestModel          string
+	LatestModelDisplay   string
+	LatestContextTokens  int64
+	LastResponseAt       *time.Time
+	TodayCostUSD         float64
+	TodayRequestCount    int
+	LatestToolName       string
+	LatestToolAt         *time.Time
+	Recent1hEditCount    int
+	Recent1hCommandCount int
+	Recent1hReadCount    int
+	ChildSummary         *AGChildModelDriftSummary
+	RoutingHealth        *AGSessionRoutingHealth
+}
+
+func (a AGSessionActivitySnapshot) HasRecentToolCounts() bool {
+	return a.Recent1hEditCount > 0 || a.Recent1hCommandCount > 0 || a.Recent1hReadCount > 0
+}
+
 type AGLocalUsageReport struct {
-	Today              AGUsageWindowSummary
-	FiveHour           AGUsageWindowSummary
-	Week               AGUsageWindowSummary
-	Month              AGUsageWindowSummary
-	AllTime            AGUsageWindowSummary
-	EarliestRecordDate *time.Time
-	WeekPeriod         *AGBillingPeriodInfo
-	MonthPeriod        *AGBillingPeriodInfo
-	OutputSpeed        AGSpeedSnapshot
-	LatestContext      *AGContextEstimate
-	ByModelMonth       []AGModelUsageSummary
-	ByModelWeek        []AGModelUsageSummary
-	ByModelToday       []AGModelUsageSummary
-	DailyTrend         []AGDailyUsagePoint
-	ConversationCount  int
-	TotalRecords       int
-	UpdatedAt          time.Time
-	Trailing7dCostUSD  float64
-	Trailing7dTokens   int64
+	Today                      AGUsageWindowSummary
+	FiveHour                   AGUsageWindowSummary
+	Week                       AGUsageWindowSummary
+	Month                      AGUsageWindowSummary
+	AllTime                    AGUsageWindowSummary
+	EarliestRecordDate         *time.Time
+	WeekPeriod                 *AGBillingPeriodInfo
+	MonthPeriod                *AGBillingPeriodInfo
+	OutputSpeed                AGSpeedSnapshot
+	LatestContext              *AGContextEstimate
+	ByModelMonth               []AGModelUsageSummary
+	ByModelWeek                []AGModelUsageSummary
+	ByModelToday               []AGModelUsageSummary
+	DailyTrend                 []AGDailyUsagePoint
+	ConversationCount          int
+	TotalRecords               int
+	UpdatedAt                  time.Time
+	Trailing7dCostUSD          float64
+	Trailing7dTokens           int64
+	RoutingSummary             *AGDashboardRoutingSummary
+	SessionRoutingHealth       map[string]AGSessionRoutingHealth
+	HardRoutingAlertCandidates []AGRoutingAlertCandidate
 }
 
 func (r AGLocalUsageReport) SummaryFor(span CostSpan) AGUsageWindowSummary {
