@@ -749,3 +749,33 @@ func TestStoreAntigravityDesktopAccountMismatchSwitchesActiveAccountAndClearsSta
 			st.AG.ActiveEmail, len(st.AG.OfficialReport.Buckets))
 	}
 }
+
+func TestStoreMarkAGRoutingEventsReadPersists(t *testing.T) {
+	tmp := t.TempDir()
+	s := &Store{
+		dataDir:   tmp,
+		prefsPath: filepath.Join(tmp, "prefs.json"),
+		indexPath: filepath.Join(tmp, "index.gob"),
+		statePath: filepath.Join(tmp, "state.json"),
+		prefs:     core.DefaultPreferences(),
+		index:     core.NewUsageIndex(),
+		pstate:    persistedState{Budget: core.NewRequestBudget(time.Now())},
+	}
+
+	key := "v1|conv-123|telemetry_drift|1797235449000|gemini-4-neon:high"
+	s.MarkAGRoutingEventsRead([]string{key})
+	st := s.ViewState()
+	if !st.AG.RoutingReadEventKeys[key] {
+		t.Fatalf("expected key %q marked read in view state, got %+v", key, st.AG.RoutingReadEventKeys)
+	}
+
+	// Reload persisted state to confirm state.json persistence.
+	s2 := &Store{
+		dataDir:   tmp,
+		statePath: filepath.Join(tmp, "state.json"),
+	}
+	s2.loadPersistedState()
+	if _, ok := s2.pstate.AGRoutingReadAt[key]; !ok {
+		t.Fatalf("expected key %q persisted in state.json, got %+v", key, s2.pstate.AGRoutingReadAt)
+	}
+}

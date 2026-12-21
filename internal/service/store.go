@@ -134,6 +134,7 @@ type persistedState struct {
 	AGTimeline       core.AGAccountTimeline                `json:"agTimeline,omitempty"`
 	AGAccounts       map[string]core.AGAccountPersistedState `json:"agAccounts,omitempty"`
 	AGRoutingSentAt  map[string]float64                    `json:"agRoutingSentAt,omitempty"`
+	AGRoutingReadAt  map[string]float64                    `json:"agRoutingReadAt,omitempty"`
 }
 
 type Store struct {
@@ -203,6 +204,7 @@ type Store struct {
 	agAttributionStore        *core.AGSourceAttributionStore
 	agQuotaEstimator          *core.AGQuotaEstimator
 	agRunningDetector         *core.AGRunningAgentDetector
+	agCatalogUpdater          *core.AGPricingCatalogUpdater
 	agSyncer                  *AGSilentSyncer
 	agLocal                   core.AGLocalUsageReport
 	agSessionActivities       map[string]core.AGSessionActivitySnapshot

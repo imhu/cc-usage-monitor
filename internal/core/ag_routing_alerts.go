@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -12,6 +13,8 @@ const (
 	agRoutingAlertFutureSkewMs     = int64(60) * 1000
 	agRoutingAlertDedupTTLSeconds  = 48.0 * 3600.0
 	agRoutingAlertFutureClockGrace = 86_400.0
+	agRoutingReadTTLSeconds        = 30.0 * 86_400.0
+	agRoutingReadMaxEntries        = 300
 )
 
 type AGRoutingNotificationItem struct {
@@ -23,13 +26,59 @@ type AGRoutingNotificationItem struct {
 }
 
 func AGRoutingAlertDedupKey(conversationID string, ev AGRoutingEvent) string {
-	return fmt.Sprintf("v%d|%s|%s|%d|%s",
-		agRoutingRuleVersion,
-		conversationID,
-		string(ev.Kind),
-		ev.AnchorTimestampMs,
-		ev.ModelKey,
-	)
+	return AGRoutingEventKey(conversationID, ev)
+}
+
+// PruneAGRoutingReadAt drops invalid/expired (>30d) entries and caps the map at the 300 most recent keys.
+func PruneAGRoutingReadAt(readAt map[string]float64, now time.Time) map[string]float64 {
+	if len(readAt) == 0 {
+		return map[string]float64{}
+	}
+	nowEpoch := float64(now.UnixNano()) / 1e9
+	type entry struct {
+		key string
+		ts  float64
+	}
+	kept := make([]entry, 0, len(readAt))
+	for k, ts := range readAt {
+		if strings.TrimSpace(k) == "" || math.IsNaN(ts) || math.IsInf(ts, 0) {
+			continue
+		}
+		age := nowEpoch - ts
+		if age >= -agRoutingAlertFutureClockGrace && age <= agRoutingReadTTLSeconds {
+			kept = append(kept, entry{key: k, ts: ts})
+		}
+	}
+	if len(kept) > agRoutingReadMaxEntries {
+		sort.Slice(kept, func(i, j int) bool {
+			if kept[i].ts != kept[j].ts {
+				return kept[i].ts > kept[j].ts
+			}
+			return kept[i].key < kept[j].key
+		})
+		kept = kept[:agRoutingReadMaxEntries]
+	}
+	out := make(map[string]float64, len(kept))
+	for _, e := range kept {
+		out[e.key] = e.ts
+	}
+	return out
+}
+
+// MarkAGRoutingEventsRead records event keys as read at now, pruning expired entries and enforcing the 300-entry cap.
+func MarkAGRoutingEventsRead(existing map[string]float64, keys []string, now time.Time) map[string]float64 {
+	nowEpoch := float64(now.UnixNano()) / 1e9
+	merged := make(map[string]float64, len(existing)+len(keys))
+	for k, ts := range existing {
+		merged[k] = ts
+	}
+	for _, k := range keys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed != "" {
+			merged[trimmed] = nowEpoch
+		}
+	}
+	return PruneAGRoutingReadAt(merged, now)
 }
 
 // EvaluateAGRoutingAlerts prunes 48h TTL dedup entries, enforces the enabled watermark &
@@ -93,9 +142,9 @@ func EvaluateAGRoutingAlerts(
 
 		items = append(items, AGRoutingNotificationItem{
 			DedupKey: key,
-			TitleZh:  "Antigravity 路由异常",
+			TitleZh:  "Antigravity 模型异常",
 			BodyZh:   fmt.Sprintf("「%s」%s", shortTitle, ev.SummaryZh),
-			TitleEn:  "Antigravity routing anomaly",
+			TitleEn:  "Antigravity model issue",
 			BodyEn:   fmt.Sprintf("%q: %s", shortTitle, ev.SummaryEn),
 		})
 	}

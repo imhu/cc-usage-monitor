@@ -11,9 +11,10 @@ type AGAggregateOptions struct {
 	Topology              map[string]AGTopologyNode
 	EvidenceByConv        map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence
 	SwitchSignalsByConv   map[string]map[AGTurnEvidenceKey]AGTurnSwitchSignal
-	EvidenceRevision      int
-	ConversationTitles    map[string]string
+	EvidenceRevision       int
+	ConversationTitles     map[string]string
 	IncludeRoutingAnalysis bool
+	Catalog                *AGCompiledCatalog
 }
 
 func AggregateAGUsage(records []AGTranscriptRecord, conversationCount int, now time.Time, officialWeeklyReset *time.Time, billingDay int) AGLocalUsageReport {
@@ -127,42 +128,52 @@ func AggregateAGUsageFull(records []AGTranscriptRecord, conversationCount int, n
 		}
 	}
 
+	cat := opts.Catalog
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
+
 	var routingSummary *AGDashboardRoutingSummary
+	var recentRoutingAnomalies []AGRoutingAlertCandidate
 	var sessionRoutingHealth map[string]AGSessionRoutingHealth
+	var sessionRoutingEvents map[string][]AGRoutingEvent
 	var hardRoutingCandidates []AGRoutingAlertCandidate
 	if opts.IncludeRoutingAnalysis {
-		routingSummary, sessionRoutingHealth, hardRoutingCandidates = analyzeAGAllSessionsRouting(
+		routingSummary, recentRoutingAnomalies, sessionRoutingHealth, sessionRoutingEvents, hardRoutingCandidates = analyzeAGAllSessionsRouting(
 			allValidRecs,
 			opts.EvidenceByConv,
 			opts.SwitchSignalsByConv,
 			opts.EvidenceRevision,
 			opts.ConversationTitles,
 			now,
+			cat,
 		)
 	}
 
 	return AGLocalUsageReport{
-		Today:                      summarizeAGRecords(todayRecs),
-		FiveHour:                   summarizeAGRecords(fiveHourRecs),
-		Week:                       summarizeAGRecords(weekRecs),
-		Month:                      summarizeAGRecords(monthRecs),
-		AllTime:                    summarizeAGRecords(allValidRecs),
+		Today:                      summarizeAGRecordsWithCatalog(todayRecs, cat),
+		FiveHour:                   summarizeAGRecordsWithCatalog(fiveHourRecs, cat),
+		Week:                       summarizeAGRecordsWithCatalog(weekRecs, cat),
+		Month:                      summarizeAGRecordsWithCatalog(monthRecs, cat),
+		AllTime:                    summarizeAGRecordsWithCatalog(allValidRecs, cat),
 		EarliestRecordDate:         earliest,
 		WeekPeriod:                 &weekPeriod,
 		MonthPeriod:                monthPeriod,
 		OutputSpeed:                EstimateAGOutputSpeed(records, now),
 		LatestContext:              latestContext,
-		ByModelMonth:               summarizeAGByModelWithTopology(monthRecs, opts.Topology),
-		ByModelWeek:                summarizeAGByModelWithTopology(weekRecs, opts.Topology),
-		ByModelToday:               summarizeAGByModelWithTopology(todayRecs, opts.Topology),
-		DailyTrend:                 buildAGDailyTrend(records, now, 14),
+		ByModelMonth:               summarizeAGByModelWithTopologyAndCatalog(monthRecs, opts.Topology, cat),
+		ByModelWeek:                summarizeAGByModelWithTopologyAndCatalog(weekRecs, opts.Topology, cat),
+		ByModelToday:               summarizeAGByModelWithTopologyAndCatalog(todayRecs, opts.Topology, cat),
+		DailyTrend:                 buildAGDailyTrendWithCatalog(records, now, 14, cat),
 		ConversationCount:          conversationCount,
 		TotalRecords:               len(records),
 		UpdatedAt:                  now,
 		Trailing7dCostUSD:          trailing7dSummary.EstimatedCostUSD,
 		Trailing7dTokens:           trailing7dSummary.TotalTokens(),
 		RoutingSummary:             routingSummary,
+		RecentRoutingAnomalies:     recentRoutingAnomalies,
 		SessionRoutingHealth:       sessionRoutingHealth,
+		SessionRoutingEvents:       sessionRoutingEvents,
 		HardRoutingAlertCandidates: hardRoutingCandidates,
 	}
 }
@@ -679,6 +690,13 @@ func SummarizeAGGeminiWeekUntil(records []AGTranscriptRecord, now time.Time, off
 }
 
 func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
+	return summarizeAGRecordsWithCatalog(records, DefaultAGCatalogRegistry.Current())
+}
+
+func summarizeAGRecordsWithCatalog(records []AGTranscriptRecord, cat *AGCompiledCatalog) AGUsageWindowSummary {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	var uncached, cacheRead, output, thinking, geminiUncached int64
 	var costUSD, savingsUSD, geminiCostUSD float64
 	unpricedMap := map[string]bool{}
@@ -690,11 +708,11 @@ func summarizeAGRecords(records []AGTranscriptRecord) AGUsageWindowSummary {
 		if r.ThinkingTokens > 0 {
 			thinking += r.ThinkingTokens
 		}
-		isGemini := IsGeminiQuotaFamily(r.Model)
+		isGemini := cat.IsGeminiQuotaFamily(r.Model)
 		if isGemini {
 			geminiUncached += r.InputTokens
 		}
-		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+		if p := cat.PriceForAt(r.Model, r.Timestamp); p != nil {
 			recCost := p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
 			costUSD += recCost
 			if isGemini {
@@ -731,6 +749,13 @@ func summarizeAGByModel(records []AGTranscriptRecord) []AGModelUsageSummary {
 }
 
 func summarizeAGByModelWithTopology(records []AGTranscriptRecord, topology map[string]AGTopologyNode) []AGModelUsageSummary {
+	return summarizeAGByModelWithTopologyAndCatalog(records, topology, DefaultAGCatalogRegistry.Current())
+}
+
+func summarizeAGByModelWithTopologyAndCatalog(records []AGTranscriptRecord, topology map[string]AGTopologyNode, cat *AGCompiledCatalog) []AGModelUsageSummary {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	type modeBucket struct {
 		tokens    int64
 		count     int
@@ -779,7 +804,7 @@ func summarizeAGByModelWithTopology(records []AGTranscriptRecord, topology map[s
 			mb.convs[r.ConversationID] = true
 		}
 
-		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+		if p := cat.PriceForAt(r.Model, r.Timestamp); p != nil {
 			a.pricedAny = true
 			recCost := p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
 			a.costUSD += recCost
@@ -863,6 +888,20 @@ func BuildAGSessionActivities(
 	routingHealth map[string]AGSessionRoutingHealth,
 	now time.Time,
 ) map[string]AGSessionActivitySnapshot {
+	return BuildAGSessionActivitiesWithCatalog(records, topology, toolActivity, routingHealth, now, DefaultAGCatalogRegistry.Current())
+}
+
+func BuildAGSessionActivitiesWithCatalog(
+	records []AGTranscriptRecord,
+	topology map[string]AGTopologyNode,
+	toolActivity map[string]AGConversationToolActivity,
+	routingHealth map[string]AGSessionRoutingHealth,
+	now time.Time,
+	cat *AGCompiledCatalog,
+) map[string]AGSessionActivitySnapshot {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	loc := now.Location()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 
@@ -895,7 +934,7 @@ func BuildAGSessionActivities(
 		}
 		if !r.Timestamp.Before(todayStart) {
 			acc.todayRequestCount++
-			if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+			if p := cat.PriceForAt(r.Model, r.Timestamp); p != nil {
 				acc.todayCostUSD += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
 			}
 		}
@@ -994,7 +1033,7 @@ func BuildAGSessionActivities(
 				}
 				hasDrift := false
 				if parentPrimary != "" && !strings.EqualFold(strings.TrimSpace(parentPrimary), "unknown") {
-					hasDrift = NormalizeAGPricingKey(parentPrimary) != NormalizeAGPricingKey(topChildModel)
+					hasDrift = cat.NormalizePricingKey(parentPrimary) != cat.NormalizePricingKey(topChildModel)
 				}
 				childSummary = &AGChildModelDriftSummary{
 					Mode:                         topMode,
@@ -1179,6 +1218,13 @@ func BuildAGModelLines(models []AGModelUsageSummary, totalCostUSD float64, money
 }
 
 func buildAGDailyTrend(records []AGTranscriptRecord, now time.Time, days int) []AGDailyUsagePoint {
+	return buildAGDailyTrendWithCatalog(records, now, days, DefaultAGCatalogRegistry.Current())
+}
+
+func buildAGDailyTrendWithCatalog(records []AGTranscriptRecord, now time.Time, days int, cat *AGCompiledCatalog) []AGDailyUsagePoint {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	loc := now.Location()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	dayStarts := make([]time.Time, days)
@@ -1209,7 +1255,7 @@ func buildAGDailyTrend(records []AGTranscriptRecord, now time.Time, days int) []
 		b.cacheRead += r.CacheReadTokens
 		b.output += r.OutputTokens
 		b.requests++
-		if p := AGPriceForAt(r.Model, r.Timestamp); p != nil {
+		if p := cat.PriceForAt(r.Model, r.Timestamp); p != nil {
 			b.cost += p.CostUSD(r.InputTokens, r.CacheReadTokens, r.OutputTokens)
 		}
 	}

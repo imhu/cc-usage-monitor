@@ -18,15 +18,15 @@ func agRoutingSummaryTooltip(r *core.AGDashboardRoutingSummary, zh bool) string 
 	if r == nil || r.Status == core.AGRoutingOK {
 		return ""
 	}
-	lines := []string{tr(zh, "近 24 小时路由检测", "Routing check (24h)")}
+	lines := []string{tr(zh, "近 24 小时模型状态", "Model status (24h)")}
 	if r.HardCount > 0 {
 		lines = append(lines, tr(zh,
-			fmt.Sprintf("确认异常: %d 次", r.HardCount),
-			fmt.Sprintf("Confirmed: %d", r.HardCount)))
+			fmt.Sprintf("模型异常: %d 次", r.HardCount),
+			fmt.Sprintf("Model issues: %d", r.HardCount)))
 	}
 	if r.SuspectedCount > 0 {
 		lines = append(lines, tr(zh,
-			fmt.Sprintf("疑似漂移: %d 次", r.SuspectedCount),
+			fmt.Sprintf("疑似降级: %d 次", r.SuspectedCount),
 			fmt.Sprintf("Suspected: %d", r.SuspectedCount)))
 	}
 	if r.LatestAnomaly != nil {
@@ -57,7 +57,7 @@ func agRoutingSummaryTooltip(r *core.AGDashboardRoutingSummary, zh bool) string 
 			lines = append(lines, detail)
 		}
 	}
-	lines = append(lines, tr(zh, "可在 Antigravity 插件查看逐轮详情", "Inspect per-turn details in the Antigravity plugin"))
+	lines = append(lines, tr(zh, "点击标为已读并收起", "Click to mark as read and hide"))
 	return strings.Join(lines, "\n")
 }
 
@@ -68,22 +68,30 @@ func (m *PopoverModel) renderAGHeader(c *ui.Context, st service.ViewState, now t
 		m.renderProviderTrigger(c, st, now, zh)
 		ui.Spacer(c)
 
-		if rs := local.RoutingSummary; rs != nil && rs.Status != core.AGRoutingOK {
+		unread := core.UnreadAGDashboardRoutingSummary(local.RecentRoutingAnomalies, st.AG.RoutingReadEventKeys, now.UnixMilli())
+		if rs := &unread.Summary; rs.Status != core.AGRoutingOK {
 			isHard := rs.Status == core.AGRoutingHard
 			tint := ColorWarning
 			cnt := rs.SuspectedCount
-			lbl := tr(zh, "疑似漂移", "Drift")
+			lbl := tr(zh, "疑似降级", "Suspected")
 			if isHard {
 				tint = ColorCritical
 				cnt = rs.HardCount
-				lbl = tr(zh, "路由异常", "Routing")
+				lbl = tr(zh, "模型异常", "Model issue")
 			}
 			if cnt > 1 {
 				lbl = fmt.Sprintf("%s %d", lbl, cnt)
 			}
 			pill := ui.Row(c.Key("ag-hdr-routing")).Height(16).Padding(0, 6).Radius(8).Gap(4).Center().
 				Background(tint.Alpha(0.14)).Border(0.75, tint.Alpha(0.32)).
+				Cursor(ui.CursorPointer).
 				Tooltip(agRoutingSummaryTooltip(rs, zh))
+			if pill.Hovered() {
+				pill.Background(tint.Alpha(0.22)).Border(0.75, tint.Alpha(0.50))
+			}
+			if pill.Clicked() {
+				m.Store.MarkAGRoutingEventsRead(unread.UnreadEventKeys)
+			}
 			pill.Children(func() {
 				ui.Box(c).Size(5.5, 5.5).Radius(2.75).Background(tint)
 				ui.Text(c, lbl).FontSize(10.5).FontWeight(600).TextColor(tint).FontFeatures("tnum").SingleLine()
@@ -183,10 +191,19 @@ func formatAGAgentRelativeAge(ref time.Time, now time.Time, zh bool) (string, bo
 	return core.FormatRelative(ref, now, zh), isLongSilent
 }
 
-func agRunningAgentsTooltip(agents []core.AGRunningAgentInfo, activities map[string]core.AGSessionActivitySnapshot, money core.MoneyFormat, now time.Time, zh bool) string {
+func agRunningAgentsTooltip(
+	agents []core.AGRunningAgentInfo,
+	activities map[string]core.AGSessionActivitySnapshot,
+	sessionEvents map[string][]core.AGRoutingEvent,
+	readEventKeys map[string]bool,
+	money core.MoneyFormat,
+	now time.Time,
+	zh bool,
+) string {
 	if len(agents) == 0 {
 		return ""
 	}
+	cutoff24h := now.Add(-24 * time.Hour).UnixMilli()
 	lines := []string{tr(zh, fmt.Sprintf("运行中的 Agent（%d）", len(agents)), fmt.Sprintf("Running Agents (%d)", len(agents)))}
 	limit := min(8, len(agents))
 	for i := 0; i < limit; i++ {
@@ -287,22 +304,23 @@ func agRunningAgentsTooltip(agents []core.AGRunningAgentInfo, activities map[str
 			}
 		}
 
-		if act.RoutingHealth != nil && act.RoutingHealth.Status != core.AGRoutingOK {
-			isHard := act.RoutingHealth.Status == core.AGRoutingHard
-			if act.RoutingHealth.LatestAnomaly != nil {
-				sum := act.RoutingHealth.LatestAnomaly.SummaryEn
+		unreadHealth := core.UnreadAGSessionRoutingHealth(a.ID, sessionEvents[a.ID], readEventKeys, &cutoff24h, "")
+		if unreadHealth != nil && unreadHealth.Status != core.AGRoutingOK {
+			isHard := unreadHealth.Status == core.AGRoutingHard
+			if unreadHealth.LatestAnomaly != nil {
+				sum := unreadHealth.LatestAnomaly.SummaryEn
 				if zh {
-					sum = act.RoutingHealth.LatestAnomaly.SummaryZh
+					sum = unreadHealth.LatestAnomaly.SummaryZh
 				}
 				if isHard {
-					lines = append(lines, "  "+tr(zh, "路由异常：", "Routing anomaly: ")+sum)
+					lines = append(lines, "  "+tr(zh, "模型异常：", "Model issue: ")+sum)
 				} else {
-					lines = append(lines, "  "+tr(zh, "疑似漂移：", "Suspected drift: ")+sum)
+					lines = append(lines, "  "+tr(zh, "疑似降级：", "Suspected downgrade: ")+sum)
 				}
 			} else if isHard {
-				lines = append(lines, "  "+tr(zh, "检测到模型路由异常", "Routing anomaly detected"))
+				lines = append(lines, "  "+tr(zh, "检测到模型异常", "Model issue detected"))
 			} else {
-				lines = append(lines, "  "+tr(zh, "检测到疑似路由漂移", "Suspected routing drift"))
+				lines = append(lines, "  "+tr(zh, "检测到疑似降级", "Suspected downgrade detected"))
 			}
 		}
 	}
@@ -361,7 +379,7 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 						runLbl = fmt.Sprintf("%d 运行中", running.TotalCount())
 					}
 					badge := ui.Row(c.Key("ag-run-hdr")).Gap(4).AlignItems(ui.Center).
-						Tooltip(agRunningAgentsTooltip(running.AllAgents(), st.AG.SessionActivities, money, now, zh))
+						Tooltip(agRunningAgentsTooltip(running.AllAgents(), st.AG.SessionActivities, st.AG.LocalReport.SessionRoutingEvents, st.AG.RoutingReadEventKeys, money, now, zh))
 					badge.Children(func() {
 						ui.Box(c).Size(5, 5).Radius(2.5).Background(ColorAGAccent)
 						ui.Text(c, runLbl).FontSize(10.5).FontWeight(500).TextColor(ColorAGAccent).FontFeatures("tnum").SingleLine()
@@ -382,7 +400,7 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 					row := ui.Row(c.Key(fmt.Sprintf("ag-proc-%d-%s", t.PID, t.Name))).FillWidth().Height(24).Padding(0, 4).Gap(7).Radius(6).AlignItems(ui.Center)
 					rowAgents := agAgentsForProcessTask(t, st)
 					if len(rowAgents) > 0 {
-						row.Tooltip(agRunningAgentsTooltip(rowAgents, st.AG.SessionActivities, money, now, zh))
+						row.Tooltip(agRunningAgentsTooltip(rowAgents, st.AG.SessionActivities, st.AG.LocalReport.SessionRoutingEvents, st.AG.RoutingReadEventKeys, money, now, zh))
 					}
 					hov := row.Hovered()
 					if hov {
@@ -393,6 +411,8 @@ func (m *PopoverModel) renderAGProcesses(c *ui.Context, st service.ViewState, zh
 						ui.Text(c, t.Name).FontSize(11.5).FontWeight(500).TextColor(ColorText).SingleLine()
 						if t.IsolatedSourceLabel != "" {
 							Chip(c, t.IsolatedSourceLabel, ColorAGAccent)
+						} else if t.CallerLabel != "" {
+							Chip(c, t.CallerLabel, ColorSecondary)
 						}
 						if len(rowAgents) > 0 {
 							rl := fmt.Sprintf("%d running", len(rowAgents))

@@ -46,6 +46,7 @@ var AGKnownModelEnums = map[int]string{
 	1533: "Gemini 4 Neon (Medium)",
 	1535: "Gemini 4 Neon (XHigh)",
 	1537: "Orchestrator (Neon)",
+	1559: "Gemini Helium (XHigh)",
 	1667: "Orchestrator (Carbon)",
 	1668: "Orchestrator (Argon)",
 	1669: "Gemini 4 Hydrogen (Orchestrator)",
@@ -460,17 +461,80 @@ func sqliteImmutableReadOnlyURI(dbPath string, hasActiveWAL bool) string {
 // ReadAGConversationGenMetadata strictly read-only reads `gen_metadata` from `dbPath`.
 // Rejects symlinks cleanly. Uses `immutable=1` only when no non-empty `-wal` is active.
 func ReadAGConversationGenMetadata(dbPath string) (rows []AGConversationGenMetadataRow, sig string, transientErr bool) {
+	rows, _, sig, transientErr = ReadAGConversationGenMetadataWithParent(dbPath, "")
+	return rows, sig, transientErr
+}
+
+// DecodeAGDerivedParentCascadeID decodes the parent cascade UUID from `parent_references.data`
+// protobuf field 6, enforcing strict canonical 36-character UUID syntax.
+func DecodeAGDerivedParentCascadeID(blob []byte) string {
+	if len(blob) == 0 {
+		return ""
+	}
+	fields, ok := agDecodeWireFields(blob, 1, map[int]bool{6: true})
+	if !ok {
+		return ""
+	}
+	raw := agFirstStringField(fields, 6)
+	if !isValidCanonicalUUID(raw) {
+		return ""
+	}
+	return raw
+}
+
+func isValidCanonicalUUID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		b := value[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if b != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func readAGDerivedParentID(ctx context.Context, db *sql.DB, conversationID string) string {
+	var trajectoryType int64
+	if err := db.QueryRowContext(ctx, "SELECT trajectory_type FROM trajectory_meta LIMIT 1;").Scan(&trajectoryType); err != nil {
+		return ""
+	}
+	if trajectoryType != 22 {
+		return ""
+	}
+	var blob []byte
+	if err := db.QueryRowContext(ctx, "SELECT data FROM parent_references ORDER BY idx ASC LIMIT 1;").Scan(&blob); err != nil || len(blob) == 0 {
+		return ""
+	}
+	parentID := DecodeAGDerivedParentCascadeID(blob)
+	if parentID == "" || strings.EqualFold(parentID, conversationID) {
+		return ""
+	}
+	return parentID
+}
+
+// ReadAGConversationGenMetadataWithParent reads `gen_metadata` and, for `trajectory_type = 22`
+// derived trajectories, extracts the parent cascade UUID from `parent_references`.
+func ReadAGConversationGenMetadataWithParent(dbPath, conversationID string) (rows []AGConversationGenMetadataRow, derivedParentID string, sig string, transientErr bool) {
 	if strings.TrimSpace(dbPath) == "" {
-		return nil, "missing", false
+		return nil, "", "missing", false
 	}
 	sig, walSize, ok := agConversationDBSignature(dbPath)
 	if !ok {
-		return nil, "missing", false
+		return nil, "", "missing", false
 	}
 
 	db, err := sql.Open("sqlite", sqliteImmutableReadOnlyURI(dbPath, walSize > 0))
 	if err != nil {
-		return nil, sig, true
+		return nil, "", sig, true
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
@@ -482,9 +546,9 @@ func ReadAGConversationGenMetadata(dbPath string) (rows []AGConversationGenMetad
 	if err != nil {
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column") {
-			return nil, sig, false
+			return nil, "", sig, false
 		}
-		return nil, sig, true
+		return nil, "", sig, true
 	}
 	defer qRows.Close()
 
@@ -501,9 +565,12 @@ func ReadAGConversationGenMetadata(dbPath string) (rows []AGConversationGenMetad
 		}
 	}
 	if err := qRows.Err(); err != nil {
-		return nil, sig, true
+		return nil, "", sig, true
 	}
-	return rows, sig, false
+	if conversationID != "" {
+		derivedParentID = readAGDerivedParentID(ctx, db, conversationID)
+	}
+	return rows, derivedParentID, sig, false
 }
 
 // AGModelPriorityLevel classifies Antigravity model strings for monotonic upgrade & enrichment:
@@ -525,6 +592,13 @@ func AGModelPriorityLevel(rawModel string) int {
 
 // IsTrustedAGModelNameCandidate guards DB `chat.modelName` against schema drift or prompt text leakage.
 func IsTrustedAGModelNameCandidate(raw string, at time.Time) bool {
+	return IsTrustedAGModelNameCandidateWithCatalog(raw, at, DefaultAGCatalogRegistry.Current())
+}
+
+func IsTrustedAGModelNameCandidateWithCatalog(raw string, at time.Time, cat *AGCompiledCatalog) bool {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > 64 {
 		return false
@@ -542,38 +616,45 @@ func IsTrustedAGModelNameCandidate(raw string, at time.Time) bool {
 	if AGModelPriorityLevel(trimmed) != 3 {
 		return false
 	}
-	if agKnownModelEnumValues[trimmed] {
+	if cat.ModelEnumValues[trimmed] {
 		return true
 	}
-	id := ParseStrictAGModelIdentity(trimmed)
+	id := cat.ParseStrictModelIdentity(trimmed)
 	if id.Family == "unknown" || id.IsOrchestratorWrapper {
 		return false
 	}
-	return AGPriceForAt(trimmed, at) != nil
+	return cat.PriceForAt(trimmed, at) != nil
 }
 
 // ResolveAGEnrichedModel upgrades Level <= 2 (Orchestrator family / unknown) models using
 // gen_metadata while protecting already-priced originals from unpriced candidates.
 func ResolveAGEnrichedModel(transcriptModel string, at time.Time, row AGConversationGenMetadataRow) string {
+	return ResolveAGEnrichedModelWithCatalog(transcriptModel, at, row, DefaultAGCatalogRegistry.Current())
+}
+
+func ResolveAGEnrichedModelWithCatalog(transcriptModel string, at time.Time, row AGConversationGenMetadataRow, cat *AGCompiledCatalog) string {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	if AGModelPriorityLevel(transcriptModel) > 2 {
 		return transcriptModel
 	}
 	candidate := ""
-	if row.ModelName != "" && IsTrustedAGModelNameCandidate(row.ModelName, at) {
+	if row.ModelName != "" && IsTrustedAGModelNameCandidateWithCatalog(row.ModelName, at, cat) {
 		candidate = row.ModelName
-	} else if mapped, ok := AGKnownModelEnums[row.UsageModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
+	} else if mapped, ok := cat.ModelEnums[row.UsageModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
 		candidate = mapped
-	} else if mapped, ok := AGKnownModelEnums[row.ModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
+	} else if mapped, ok := cat.ModelEnums[row.ModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
 		candidate = mapped
 	} else if row.ExecutionModelEnum > 0 && row.ModelEnum == row.ExecutionModelEnum {
-		if mapped, ok := AGKnownModelEnums[row.ExecutionModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
+		if mapped, ok := cat.ModelEnums[row.ExecutionModelEnum]; ok && AGModelPriorityLevel(mapped) == 3 {
 			candidate = mapped
 		}
 	}
 	if candidate == "" {
 		return transcriptModel
 	}
-	if AGPriceForAt(transcriptModel, at) != nil && AGPriceForAt(candidate, at) == nil {
+	if cat.PriceForAt(transcriptModel, at) != nil && cat.PriceForAt(candidate, at) == nil {
 		return transcriptModel
 	}
 	return candidate
@@ -595,6 +676,20 @@ func EnrichAGTranscriptRecordsWithEvidence(
 	lookahead int,
 	resolveModels bool,
 ) ([]AGTranscriptRecord, int, map[AGTurnEvidenceKey]AGTurnTelemetryEvidence) {
+	return EnrichAGTranscriptRecordsWithEvidenceAndCatalog(records, nominalModels, genRows, lookahead, resolveModels, DefaultAGCatalogRegistry.Current())
+}
+
+func EnrichAGTranscriptRecordsWithEvidenceAndCatalog(
+	records []AGTranscriptRecord,
+	nominalModels []string,
+	genRows []AGConversationGenMetadataRow,
+	lookahead int,
+	resolveModels bool,
+	cat *AGCompiledCatalog,
+) ([]AGTranscriptRecord, int, map[AGTurnEvidenceKey]AGTurnTelemetryEvidence) {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	if len(records) == 0 || len(genRows) == 0 {
 		return records, 0, nil
 	}
@@ -678,7 +773,14 @@ func EnrichAGTranscriptRecordsWithEvidence(
 		}
 
 		if resolveModels {
-			out[i].Model = ResolveAGEnrichedModel(rec.Model, rec.Timestamp, g)
+			baseModel := nom
+			resolved := ResolveAGEnrichedModelWithCatalog(baseModel, rec.Timestamp, g, cat)
+			if resolved == baseModel && rec.Model != baseModel {
+				if cat.PriceForAt(rec.Model, rec.Timestamp) != nil && cat.PriceForAt(baseModel, rec.Timestamp) == nil {
+					resolved = rec.Model
+				}
+			}
+			out[i].Model = resolved
 		}
 		if g.HasThinking {
 			out[i].ThinkingTokens = g.ThinkingTokens

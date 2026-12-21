@@ -1740,9 +1740,9 @@ func (m *SettingsModel) renderGeneralTab(c *ui.Context, st service.ViewState, zh
 
 	Hairline(c)
 
-	settingsRow(c, tr(zh, "模型路由异常提醒", "Routing anomaly alerts"),
-		tr(zh, "检测到模型路由冲突、思考归零或短时回落时发送通知（疑似漂移仅在界面提示）",
-			"Notify on confirmed model mismatch, zero thinking, or transient dip (suspected drift stays in UI)."), func() {
+	settingsRow(c, tr(zh, "模型异常提醒", "Model issue alerts"),
+		tr(zh, "确认发生模型不一致、思考归零或短时回落时发送通知（疑似降级仅在界面提示）",
+			"Notify on confirmed model mismatch, zero thinking, or transient dip (suspected downgrade stays in UI)."), func() {
 			AccentSwitch(c, "sw-ag-routing-alert", st.Prefs.AGEnableRoutingAlerts(), ColorAGAccent, func(on bool) {
 				m.Store.UpdatePrefs(func(p *core.Preferences) {
 					v := on

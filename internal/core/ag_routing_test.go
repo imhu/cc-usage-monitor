@@ -2,8 +2,10 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -365,5 +367,144 @@ func TestAnalyzeAGSessionRoutingPlanExecuteNoFalsePositive(t *testing.T) {
 	)
 	if res3.Health.Status != AGRoutingOK || res3.Health.HardCount != 0 {
 		t.Fatalf("expected Plan-Execute handoff to suppress transient_downgrade_dip, got health=%+v events=%+v", res3.Health, res3.Events)
+	}
+
+	// 4. Plan-Execute execution turns (after exit_plan_mode) using non-thinking Helium High
+	// must NOT false-alarm as thinking_dropped, while a subsequent planning turn after USER_INPUT still triggers.
+	tkPos := int64(120)
+	p0 := AGTranscriptRecord{ConversationID: "conv-pe-exec", Timestamp: baseTime, Model: "gemini-4-neon-high", InputTokens: 3000, CacheReadTokens: 30000, OutputTokens: 300, ThinkingTokens: 120}
+	e1 := AGTranscriptRecord{ConversationID: "conv-pe-exec", Timestamp: baseTime.Add(20 * time.Second), Model: "gemini-helium-high", InputTokens: 3100, CacheReadTokens: 31000, OutputTokens: 320}
+	e2 := AGTranscriptRecord{ConversationID: "conv-pe-exec", Timestamp: baseTime.Add(40 * time.Second), Model: "gemini-helium-high", InputTokens: 3200, CacheReadTokens: 32000, OutputTokens: 240}
+	peSigs := map[AGTurnEvidenceKey]AGTurnSwitchSignal{
+		NewAGTurnEvidenceKey(p0): {HasExitPlanMode: true},
+		NewAGTurnEvidenceKey(e2): {HasEnterPlanMode: true},
+	}
+	peEv := map[AGTurnEvidenceKey]AGTurnTelemetryEvidence{
+		NewAGTurnEvidenceKey(p0): {MatchConfidence: AGTelemetryExactUnique, NominalModel: p0.Model, ThinkingState: AGThinkingPositive, ThinkingTokens: &tkPos},
+		NewAGTurnEvidenceKey(e1): {MatchConfidence: AGTelemetryExactUnique, NominalModel: e1.Model, ThinkingState: AGThinkingExplicitZero},
+		NewAGTurnEvidenceKey(e2): {MatchConfidence: AGTelemetryExactUnique, NominalModel: e2.Model, ThinkingState: AGThinkingExplicitZero},
+	}
+	res4 := AnalyzeAGSessionRouting("conv-pe-exec", []AGTranscriptRecord{p0, e1, e2}, peEv, peSigs, nil, 1)
+	if res4.Health.Status != AGRoutingOK || res4.Health.HardCount != 0 {
+		t.Fatalf("expected Helium execution phase turns to suppress thinking_dropped, got health=%+v events=%+v", res4.Health, res4.Events)
+	}
+
+	pNext := AGTranscriptRecord{ConversationID: "conv-pe-exec", Timestamp: baseTime.Add(80 * time.Second), Model: "gemini-4-neon-high", InputTokens: 35000, CacheReadTokens: 0, OutputTokens: 260}
+	peSigs[NewAGTurnEvidenceKey(pNext)] = AGTurnSwitchSignal{PrecededByUserInput: true}
+	peEv[NewAGTurnEvidenceKey(pNext)] = AGTurnTelemetryEvidence{MatchConfidence: AGTelemetryExactUnique, NominalModel: pNext.Model, ThinkingState: AGThinkingExplicitZero}
+	res5 := AnalyzeAGSessionRouting("conv-pe-exec", []AGTranscriptRecord{p0, e1, e2, pNext}, peEv, peSigs, nil, 1)
+	if res5.Health.Status != AGRoutingHard || res5.Health.HardCount != 1 || res5.Health.LatestAnomaly == nil || res5.Health.LatestAnomaly.Kind != AGRoutingThinkingDropped {
+		t.Fatalf("expected post-USER_INPUT planning turn with explicit_zero to still trigger thinking_dropped, got health=%+v events=%+v", res5.Health, res5.Events)
+	}
+}
+
+func TestAGRoutingTargetModelMatchingAndReadState(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var records []AGTranscriptRecord
+	evidence := map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence{}
+
+	addTurn := func(convID string, ts time.Time, model string, outTok, thinkTok, ttftMs, streamMs int64) {
+		r := AGTranscriptRecord{
+			ConversationID:  convID,
+			Timestamp:       ts,
+			Model:           model,
+			InputTokens:     2000,
+			CacheReadTokens: 40000,
+			OutputTokens:    outTok,
+			ThinkingTokens:  thinkTok,
+			HasTTFT:         true,
+			TTFTMs:          ttftMs,
+			StreamingMs:     streamMs,
+		}
+		records = append(records, r)
+		if evidence[convID] == nil {
+			evidence[convID] = map[AGTurnEvidenceKey]AGTurnTelemetryEvidence{}
+		}
+		tk := thinkTok
+		evidence[convID][NewAGTurnEvidenceKey(r)] = AGTurnTelemetryEvidence{
+			MatchConfidence: AGTelemetryExactUnique,
+			NominalModel:    model,
+			ThinkingState:   AGThinkingPositive,
+			ThinkingTokens:  &tk,
+		}
+	}
+
+	// Build 25 baseline turns for Neon (High) (~60 tok/s, 5s TTFT, 45% thinking)
+	// and 25 baseline turns for Hydrogen (High) (~180 tok/s, 1.5s TTFT, 8% thinking).
+	for i := 0; i < 25; i++ {
+		ts := now.Add(-time.Duration(100-i) * time.Minute)
+		addTurn("base-neon", ts, "gemini-4-neon-high", 300, 135, 5000, 5000)
+		addTurn("base-hydro", ts, "gemini-4-hydrogen-high", 360, 29, 1500, 2000)
+	}
+
+	// Inspected conversation claims Neon (High) but behaves like Hydrogen for 3 turns.
+	var targetRecs []AGTranscriptRecord
+	targetEv := map[AGTurnEvidenceKey]AGTurnTelemetryEvidence{}
+	for i := 0; i < 3; i++ {
+		r := AGTranscriptRecord{
+			ConversationID:  "conv-drift",
+			Timestamp:       now.Add(-time.Duration(3-i) * time.Minute),
+			Model:           "gemini-4-neon-high",
+			InputTokens:     2000,
+			CacheReadTokens: 40000,
+			OutputTokens:    360,
+			ThinkingTokens:  29,
+			HasTTFT:         true,
+			TTFTMs:          1500,
+			StreamingMs:     2000,
+		}
+		targetRecs = append(targetRecs, r)
+		tk := int64(29)
+		targetEv[NewAGTurnEvidenceKey(r)] = AGTurnTelemetryEvidence{
+			MatchConfidence: AGTelemetryExactUnique,
+			NominalModel:    "gemini-4-neon-high",
+			ThinkingState:   AGThinkingPositive,
+			ThinkingTokens:  &tk,
+		}
+	}
+	baseIdx := BuildAGModelBaselineIndex(records, evidence, now)
+	res := AnalyzeAGSessionRouting("conv-drift", targetRecs, targetEv, nil, baseIdx, 1)
+	if res.Health.Status != AGRoutingSuspected || len(res.Events) != 1 {
+		t.Fatalf("expected 1 suspected drift event, got %+v / %+v", res.Health, res.Events)
+	}
+	ev := res.Events[0]
+	if ev.SuspectedTargetModel != "Gemini 4 Hydrogen" {
+		t.Fatalf("expected cross-family collapsed target 'Gemini 4 Hydrogen', got %q (zh=%q)", ev.SuspectedTargetModel, ev.SummaryZh)
+	}
+	if !strings.Contains(ev.SummaryZh, "Gemini 4 Hydrogen") {
+		t.Fatalf("expected summaryZh to mention target model, got %q", ev.SummaryZh)
+	}
+
+	// Unread summary + click-to-mark-read
+	cands := []AGRoutingAlertCandidate{{ConversationID: "conv-drift", Title: "Drift Test", Event: ev}}
+	unread1 := UnreadAGDashboardRoutingSummary(cands, nil, now.UnixMilli())
+	if unread1.Summary.Status != AGRoutingSuspected || len(unread1.UnreadEventKeys) != 1 {
+		t.Fatalf("expected 1 unread suspected item, got %+v", unread1)
+	}
+	readAt := MarkAGRoutingEventsRead(nil, unread1.UnreadEventKeys, now)
+	readKeys := map[string]bool{}
+	for k := range readAt {
+		readKeys[k] = true
+	}
+	unread2 := UnreadAGDashboardRoutingSummary(cands, readKeys, now.UnixMilli())
+	if unread2.Summary.Status != AGRoutingOK || len(unread2.UnreadEventKeys) != 0 {
+		t.Fatalf("expected read event cleared from dashboard summary, got %+v", unread2)
+	}
+	if h := UnreadAGSessionRoutingHealth("conv-drift", res.Events, readKeys, nil, "1"); h != nil {
+		t.Fatalf("expected read event cleared from session health tooltip, got %+v", h)
+	}
+
+	// 300-entry cap & 30-day TTL pruning
+	many := map[string]float64{}
+	many["expired"] = float64(now.Add(-31 * 24 * time.Hour).Unix())
+	for i := 0; i < 320; i++ {
+		many[fmt.Sprintf("k-%03d", i)] = float64(now.Add(-time.Duration(i) * time.Minute).Unix())
+	}
+	pruned := PruneAGRoutingReadAt(many, now)
+	if len(pruned) != 300 {
+		t.Fatalf("expected pruned map capped at 300, got %d", len(pruned))
+	}
+	if _, ok := pruned["expired"]; ok {
+		t.Fatal("expected expired 31d key pruned")
 	}
 }

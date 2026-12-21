@@ -68,21 +68,24 @@ func agFieldSourceLabel(src string, zh bool) string {
 
 // DetectAGFieldMismatch checks same-turn model metadata consistency using strict short-circuit precedence.
 func DetectAGFieldMismatch(ev AGTurnTelemetryEvidence) *AGFieldMismatchMatch {
-	return detectAGFieldMismatch(ev, false)
+	return detectAGFieldMismatch(ev, false, DefaultAGCatalogRegistry.Current())
 }
 
-func detectAGFieldMismatch(ev AGTurnTelemetryEvidence, ignorePlanExecConfig bool) *AGFieldMismatchMatch {
+func detectAGFieldMismatch(ev AGTurnTelemetryEvidence, ignorePlanExecConfig bool, cat *AGCompiledCatalog) *AGFieldMismatchMatch {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	if ev.MatchConfidence == AGTelemetryUnmatched {
 		return nil
 	}
-	chatId := resolveAGIdentityFromEnum(ev.ChatModelEnum)
-	usageId := resolveAGIdentityFromEnum(ev.UsageModelEnum)
-	execId := resolveAGIdentityFromEnum(ev.ExecutionModelEnum)
-	rawId := ParseStrictAGModelIdentity(ev.RawModelID)
-	dispId := ParseStrictAGModelIdentity(ev.DisplayModelName)
+	chatId := resolveAGIdentityFromEnumWithCatalog(ev.ChatModelEnum, cat)
+	usageId := resolveAGIdentityFromEnumWithCatalog(ev.UsageModelEnum, cat)
+	execId := resolveAGIdentityFromEnumWithCatalog(ev.ExecutionModelEnum, cat)
+	rawId := cat.ParseStrictModelIdentity(ev.RawModelID)
+	dispId := cat.ParseStrictModelIdentity(ev.DisplayModelName)
 	nominalId := AGUnknownModelIdentity
 	if ev.MatchConfidence == AGTelemetryExactUnique {
-		nominalId = ParseStrictAGModelIdentity(ev.NominalModel)
+		nominalId = cat.ParseStrictModelIdentity(ev.NominalModel)
 	}
 
 	isOrchTurn := chatId.IsOrchestratorWrapper || nominalId.IsOrchestratorWrapper || dispId.IsOrchestratorWrapper
@@ -191,12 +194,17 @@ type agBaselineBucket struct {
 }
 
 type agBaselinePercentiles struct {
+	thinkP10 *float64
 	thinkP25 *float64
 	thinkP50 *float64
+	tpsP10   *float64
 	tpsP50   *float64
 	tpsP75   *float64
+	tpsP90   *float64
+	ttftP10  *float64
 	ttftP25  *float64
 	ttftP50  *float64
+	ttftP90  *float64
 }
 
 type agBaselineCacheKey struct {
@@ -208,9 +216,10 @@ type agBaselineCacheKey struct {
 }
 
 type AGModelBaselineIndex struct {
-	buckets  map[string]*agBaselineBucket
-	Revision string
-	cache    map[agBaselineCacheKey]agBaselinePercentiles
+	buckets    map[string]*agBaselineBucket
+	identities []AGStrictModelIdentity
+	Revision   string
+	cache      map[agBaselineCacheKey]agBaselinePercentiles
 }
 
 func agNearestPercentile(sorted []float64, p float64) *float64 {
@@ -235,6 +244,18 @@ func BuildAGModelBaselineIndex(
 	evidenceByConv map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence,
 	now time.Time,
 ) *AGModelBaselineIndex {
+	return BuildAGModelBaselineIndexWithCatalog(records, evidenceByConv, now, DefaultAGCatalogRegistry.Current())
+}
+
+func BuildAGModelBaselineIndexWithCatalog(
+	records []AGTranscriptRecord,
+	evidenceByConv map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence,
+	now time.Time,
+	cat *AGCompiledCatalog,
+) *AGModelBaselineIndex {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	nowMs := now.UnixNano() / 1e6
 	minMs := nowMs - agBaselineWindowMs
 	maxMs := nowMs + 60_000
@@ -260,6 +281,7 @@ func BuildAGModelBaselineIndex(
 	})
 
 	buckets := map[string]*agBaselineBucket{}
+	identityByKey := map[string]AGStrictModelIdentity{}
 	totalSamples := 0
 
 	for _, item := range filtered {
@@ -270,7 +292,7 @@ func BuildAGModelBaselineIndex(
 				ev = &e
 			}
 		}
-		id := resolveAGEffectiveIdentity(r, ev)
+		id := resolveAGEffectiveIdentityWithCatalog(r, ev, cat)
 		if id.Family == "unknown" || id.IsOrchestratorWrapper {
 			continue
 		}
@@ -278,6 +300,7 @@ func BuildAGModelBaselineIndex(
 		if b == nil {
 			b = &agBaselineBucket{}
 			buckets[id.BaselineKey] = b
+			identityByKey[id.BaselineKey] = id
 		}
 		outTok := max(int64(0), r.OutputTokens)
 		if outTok >= 80 {
@@ -297,7 +320,7 @@ func BuildAGModelBaselineIndex(
 				totalSamples++
 			}
 		}
-		if outTok >= 80 && r.StreamingMs >= 300 {
+		if outTok >= 80 && r.StreamingMs >= 1000 {
 			rate := float64(outTok) / (float64(r.StreamingMs) / 1000.0)
 			if !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 && rate <= agMaxRealisticTps {
 				b.tps.samples = append(b.tps.samples, agBaselineSample{
@@ -314,6 +337,14 @@ func BuildAGModelBaselineIndex(
 		}
 	}
 
+	identities := make([]AGStrictModelIdentity, 0, len(identityByKey))
+	for _, id := range identityByKey {
+		identities = append(identities, id)
+	}
+	sort.Slice(identities, func(i, j int) bool {
+		return identities[i].BaselineKey < identities[j].BaselineKey
+	})
+
 	for _, b := range buckets {
 		b.thinkShares.finalize()
 		b.tps.finalize()
@@ -322,9 +353,10 @@ func BuildAGModelBaselineIndex(
 
 	rev := fmt.Sprintf("v%d:m%d:s%d", agRoutingRuleVersion, len(buckets), totalSamples)
 	return &AGModelBaselineIndex{
-		buckets:  buckets,
-		Revision: rev,
-		cache:    map[agBaselineCacheKey]agBaselinePercentiles{},
+		buckets:    buckets,
+		identities: identities,
+		Revision:   rev,
+		cache:      map[agBaselineCacheKey]agBaselinePercentiles{},
 	}
 }
 
@@ -359,18 +391,23 @@ func (idx *AGModelBaselineIndex) query(baselineKey, excludingConvID string, befo
 	var out agBaselinePercentiles
 	if len(thinkVals) >= agBaselineMinSamples {
 		sort.Float64s(thinkVals)
+		out.thinkP10 = agNearestPercentile(thinkVals, 0.10)
 		out.thinkP25 = agNearestPercentile(thinkVals, 0.25)
 		out.thinkP50 = agNearestPercentile(thinkVals, 0.50)
 	}
 	if len(tpsVals) >= agBaselineMinSamples {
 		sort.Float64s(tpsVals)
+		out.tpsP10 = agNearestPercentile(tpsVals, 0.10)
 		out.tpsP50 = agNearestPercentile(tpsVals, 0.50)
 		out.tpsP75 = agNearestPercentile(tpsVals, 0.75)
+		out.tpsP90 = agNearestPercentile(tpsVals, 0.90)
 	}
 	if len(ttftVals) >= agBaselineMinSamples {
 		sort.Float64s(ttftVals)
+		out.ttftP10 = agNearestPercentile(ttftVals, 0.10)
 		out.ttftP25 = agNearestPercentile(ttftVals, 0.25)
 		out.ttftP50 = agNearestPercentile(ttftVals, 0.50)
+		out.ttftP90 = agNearestPercentile(ttftVals, 0.90)
 	}
 	idx.cache[ck] = out
 	return out
@@ -416,6 +453,164 @@ func agMedian3(a, b, c float64) float64 {
 	return s[1]
 }
 
+func matchAGSuspectedTargetModel(
+	currentIdentity AGStrictModelIdentity,
+	baseThinkP50 float64,
+	baseTpsP50 *float64,
+	baseTtftP50 *float64,
+	winThink float64,
+	winTps *float64,
+	winTtft *float64,
+	speedSpiked, ttftDropped bool,
+	baselineIndex *AGModelBaselineIndex,
+	convID string,
+	beforeTsMs int64,
+	cat *AGCompiledCatalog,
+) string {
+	if (!speedSpiked && !ttftDropped) || baselineIndex == nil {
+		return ""
+	}
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
+
+	type scoredCandidate struct {
+		label      string
+		score      float64
+		familyRank int
+	}
+	bestByLabel := map[string]scoredCandidate{}
+
+	for _, cand := range baselineIndex.identities {
+		if cand.BaselineKey == currentIdentity.BaselineKey {
+			continue
+		}
+		if cand.Family == "unknown" || cand.IsOrchestratorWrapper {
+			continue
+		}
+		if cand.TierGroup != currentIdentity.TierGroup {
+			continue
+		}
+		if CompareAGModelTier(currentIdentity, cand) != 1 {
+			continue
+		}
+
+		cs := baselineIndex.query(cand.BaselineKey, convID, beforeTsMs)
+
+		if speedSpiked {
+			if winTps == nil || *winTps <= 0 || baseTpsP50 == nil || *baseTpsP50 <= 0 ||
+				cs.tpsP50 == nil || *cs.tpsP50 <= 0 || cs.tpsP10 == nil || cs.tpsP90 == nil {
+				continue
+			}
+			wt, bt, ct := *winTps, *baseTpsP50, *cs.tpsP50
+			if !(ct > bt*1.15) || wt < *cs.tpsP10 || wt > *cs.tpsP90 {
+				continue
+			}
+			if !(math.Abs(math.Log(wt/ct)) < math.Abs(math.Log(wt/bt))*0.65) {
+				continue
+			}
+		}
+
+		if ttftDropped {
+			if winTtft == nil || baseTtftP50 == nil || cs.ttftP50 == nil || cs.ttftP10 == nil || cs.ttftP90 == nil {
+				continue
+			}
+			wf, bf, cf := *winTtft, *baseTtftP50, *cs.ttftP50
+			if !(cf < bf*0.85) || wf < *cs.ttftP10 || wf > *cs.ttftP90 {
+				continue
+			}
+			if !(math.Abs(math.Log((wf+100.0)/(cf+100.0))) < math.Abs(math.Log((wf+100.0)/(bf+100.0)))*0.65) {
+				continue
+			}
+		}
+
+		// Contradiction guards on non-triggering metrics.
+		if !ttftDropped && winTtft != nil && cs.ttftP90 != nil && *winTtft > *cs.ttftP90*1.25 {
+			continue
+		}
+		if !speedSpiked && winTps != nil && cs.tpsP10 != nil && cs.tpsP90 != nil {
+			if *winTps < *cs.tpsP10*0.75 || *winTps > *cs.tpsP90*1.25 {
+				continue
+			}
+		}
+		if cs.thinkP25 != nil && cs.thinkP10 != nil && *cs.thinkP25 > baseThinkP50*1.1 && winThink < *cs.thinkP10*0.5 {
+			continue
+		}
+
+		weightedSum := 0.0
+		totalWeight := 0.0
+		if winTps != nil && *winTps > 0 && cs.tpsP50 != nil && *cs.tpsP50 > 0 {
+			w := 0.5
+			if speedSpiked {
+				w = 1.0
+			}
+			weightedSum += math.Abs(math.Log(*winTps / *cs.tpsP50)) * w
+			totalWeight += w
+		}
+		if winTtft != nil && cs.ttftP50 != nil {
+			w := 0.5
+			if ttftDropped {
+				w = 1.0
+			}
+			weightedSum += math.Abs(math.Log((*winTtft+100.0)/(*cs.ttftP50+100.0))) * w
+			totalWeight += w
+		}
+		if cs.thinkP50 != nil {
+			w := 0.35
+			weightedSum += math.Abs(winThink-*cs.thinkP50) * w
+			totalWeight += w
+		}
+		if totalWeight <= 0 {
+			continue
+		}
+		score := weightedSum / totalWeight
+		if score > 0.45 {
+			continue
+		}
+
+		// Cross-family matches collapse to family label; same-family keeps effort label.
+		displayLabel := cand.CanonicalLabel
+		if cand.Family != currentIdentity.Family {
+			if famLabel, ok := cat.FamilyLabel(cand.Family); ok && famLabel != "" {
+				displayLabel = famLabel
+			}
+		}
+
+		if existing, ok := bestByLabel[displayLabel]; !ok || score < existing.score {
+			bestByLabel[displayLabel] = scoredCandidate{
+				label:      displayLabel,
+				score:      score,
+				familyRank: cand.FamilyRank,
+			}
+		}
+	}
+
+	if len(bestByLabel) == 0 {
+		return ""
+	}
+	ranked := make([]scoredCandidate, 0, len(bestByLabel))
+	for _, sc := range bestByLabel {
+		ranked = append(ranked, sc)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if math.Abs(ranked[i].score-ranked[j].score) >= 1e-9 {
+			return ranked[i].score < ranked[j].score
+		}
+		if ranked[i].familyRank != ranked[j].familyRank {
+			return ranked[i].familyRank > ranked[j].familyRank
+		}
+		return ranked[i].label < ranked[j].label
+	})
+	best := ranked[0]
+	if len(ranked) >= 2 {
+		second := ranked[1]
+		if second.score <= best.score*1.15 && (second.score-best.score) < 0.08 {
+			return ""
+		}
+	}
+	return best.label
+}
+
 // AnalyzeAGSessionRouting analyzes one conversation chronologically for deterministic hard routing
 // anomalies, intentional model switches, and correlated 3-turn telemetry drift.
 func AnalyzeAGSessionRouting(
@@ -426,9 +621,24 @@ func AnalyzeAGSessionRouting(
 	baselineIndex *AGModelBaselineIndex,
 	evidenceRevision int,
 ) agSessionRoutingAnalysis {
-	baseRev := fmt.Sprintf("%d|0", evidenceRevision)
+	return AnalyzeAGSessionRoutingWithCatalog(convID, records, evidenceByKey, switchSignals, baselineIndex, evidenceRevision, DefaultAGCatalogRegistry.Current())
+}
+
+func AnalyzeAGSessionRoutingWithCatalog(
+	convID string,
+	records []AGTranscriptRecord,
+	evidenceByKey map[AGTurnEvidenceKey]AGTurnTelemetryEvidence,
+	switchSignals map[AGTurnEvidenceKey]AGTurnSwitchSignal,
+	baselineIndex *AGModelBaselineIndex,
+	evidenceRevision int,
+	cat *AGCompiledCatalog,
+) agSessionRoutingAnalysis {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
+	baseRev := fmt.Sprintf("%d|0|cat%d", evidenceRevision, cat.Generation)
 	if baselineIndex != nil && baselineIndex.Revision != "" {
-		baseRev = fmt.Sprintf("%d|%s", evidenceRevision, baselineIndex.Revision)
+		baseRev = fmt.Sprintf("%d|%s|cat%d", evidenceRevision, baselineIndex.Revision, cat.Generation)
 	}
 	if len(records) == 0 {
 		return agSessionRoutingAnalysis{
@@ -482,7 +692,7 @@ func AnalyzeAGSessionRouting(
 				signals[i] = &cp
 			}
 		}
-		identities[i] = resolveAGEffectiveIdentity(it.rec, evidences[i])
+		identities[i] = resolveAGEffectiveIdentityWithCatalog(it.rec, evidences[i], cat)
 	}
 
 	compactions := DetectAGCompactionTurnSet(ordered)
@@ -504,6 +714,28 @@ func AnalyzeAGSessionRouting(
 		}
 	}
 
+	inPlanExecPhase := make([]bool, n)
+	execPhase := false
+	for i := 0; i < n; i++ {
+		if signals[i] != nil {
+			if signals[i].PrecededByUserInput || signals[i].PrecededByEnterPlanMode {
+				execPhase = false
+			}
+			if signals[i].PrecededByExitPlanMode {
+				execPhase = true
+			}
+		}
+		inPlanExecPhase[i] = execPhase
+		if signals[i] != nil {
+			if signals[i].HasEnterPlanMode {
+				execPhase = false
+			}
+			if signals[i].HasExitPlanMode {
+				execPhase = true
+			}
+		}
+	}
+
 	var events []AGRoutingEvent
 	hardTurnSet := map[int]bool{}
 
@@ -513,7 +745,7 @@ func AnalyzeAGSessionRouting(
 		if ev == nil || ev.MatchConfidence == AGTelemetryUnmatched {
 			continue
 		}
-		if m := detectAGFieldMismatch(*ev, true); m != nil {
+		if m := detectAGFieldMismatch(*ev, true, cat); m != nil {
 			tIdx := i + 1
 			hardTurnSet[tIdx] = true
 			events = append(events, AGRoutingEvent{
@@ -585,7 +817,8 @@ func AnalyzeAGSessionRouting(
 		id := identities[i]
 		ev := evidences[i]
 		outTok := max(int64(0), ordered[i].OutputTokens)
-		qualifies := id.Family != "unknown" &&
+		qualifies := !inPlanExecPhase[i] &&
+			id.Family != "unknown" &&
 			!id.IsOrchestratorWrapper &&
 			id.TierGroup == "gemini" &&
 			id.IsReasoningModel &&
@@ -664,7 +897,7 @@ func AnalyzeAGSessionRouting(
 				nextStartSig := signals[next.startIdx]
 				entryByUser := curStartSig != nil && curStartSig.PrecededByUserInput
 				exitByUser := nextStartSig != nil && nextStartSig.PrecededByUserInput
-				entryByPlan := inPlanModeBefore[cur.startIdx] || (curStartSig != nil && (curStartSig.HasEnterPlanMode || curStartSig.PrecededByExitPlanMode))
+				entryByPlan := inPlanModeBefore[cur.startIdx] || inPlanExecPhase[cur.startIdx] || (curStartSig != nil && (curStartSig.HasEnterPlanMode || curStartSig.PrecededByExitPlanMode))
 				exitByPlan := nextStartSig != nil && (nextStartSig.PrecededByExitPlanMode || nextStartSig.PrecededByEnterPlanMode)
 				if !exitByPlan {
 					for idx := cur.startIdx; idx <= cur.endIdx; idx++ {
@@ -783,14 +1016,14 @@ func AnalyzeAGSessionRouting(
 		}
 
 		type driftWinStats struct {
-			winThink     float64
-			baseThink    float64
-			winTps       float64
-			baseTps      float64
-			speedSpiked  bool
-			winTtft      float64
-			baseTtft     float64
-			ttftDropped  bool
+			winThink    float64
+			baseThink   float64
+			winTps      *float64
+			baseTps     *float64
+			speedSpiked bool
+			winTtft     *float64
+			baseTtft    *float64
+			ttftDropped bool
 		}
 
 		flushCandRun := func() {
@@ -815,37 +1048,59 @@ func AnalyzeAGSessionRouting(
 				thinkPct := int(math.Round(bestStats.winThink * 100.0))
 				baseThinkPct := int(math.Round(bestStats.baseThink * 100.0))
 
-				detailZhParts := []string{fmt.Sprintf("思考占比 %d%%（基线 %d%%）", thinkPct, baseThinkPct)}
-				detailEnParts := []string{fmt.Sprintf("thinking %d%% (baseline %d%%)", thinkPct, baseThinkPct)}
-				if bestStats.speedSpiked {
-					detailZhParts = append(detailZhParts, fmt.Sprintf("速度 %.0f tok/s（基线 %.0f）", bestStats.winTps, bestStats.baseTps))
-					detailEnParts = append(detailEnParts, fmt.Sprintf("speed %.0f tok/s (baseline %.0f)", bestStats.winTps, bestStats.baseTps))
+				detailZhParts := []string{fmt.Sprintf("思考占比 %d%%（平时 %d%%）", thinkPct, baseThinkPct)}
+				detailEnParts := []string{fmt.Sprintf("thinking %d%% (typical %d%%)", thinkPct, baseThinkPct)}
+				if bestStats.speedSpiked && bestStats.winTps != nil && bestStats.baseTps != nil {
+					detailZhParts = append(detailZhParts, fmt.Sprintf("速度 %.0f tok/s（平时 %.0f）", *bestStats.winTps, *bestStats.baseTps))
+					detailEnParts = append(detailEnParts, fmt.Sprintf("speed %.0f tok/s (typical %.0f)", *bestStats.winTps, *bestStats.baseTps))
 				}
-				if bestStats.ttftDropped {
-					detailZhParts = append(detailZhParts, fmt.Sprintf("TTFT %.1fs（基线 %.1fs）", bestStats.winTtft/1000.0, bestStats.baseTtft/1000.0))
-					detailEnParts = append(detailEnParts, fmt.Sprintf("TTFT %.1fs (baseline %.1fs)", bestStats.winTtft/1000.0, bestStats.baseTtft/1000.0))
+				if bestStats.ttftDropped && bestStats.winTtft != nil && bestStats.baseTtft != nil {
+					detailZhParts = append(detailZhParts, fmt.Sprintf("首字 %.1fs（平时 %.1fs）", *bestStats.winTtft/1000.0, *bestStats.baseTtft/1000.0))
+					detailEnParts = append(detailEnParts, fmt.Sprintf("TTFT %.1fs (typical %.1fs)", *bestStats.winTtft/1000.0, *bestStats.baseTtft/1000.0))
 				}
 				if withCliff {
-					detailZhParts = append(detailZhParts, "伴随短间隔缓存断层")
-					detailEnParts = append(detailEnParts, "with short-gap cache cliff")
+					detailZhParts = append(detailZhParts, "缓存突然失效")
+					detailEnParts = append(detailEnParts, "cache dropped")
 				}
 				var cliffPtr *bool
 				if withCliff {
 					v := true
 					cliffPtr = &v
 				}
+				suspectedTarget := matchAGSuspectedTargetModel(
+					firstInfo.identity,
+					bestStats.baseThink,
+					bestStats.baseTps,
+					bestStats.baseTtft,
+					bestStats.winThink,
+					bestStats.winTps,
+					bestStats.winTtft,
+					bestStats.speedSpiked,
+					bestStats.ttftDropped,
+					baselineIndex,
+					convID,
+					orderedTs[firstInfo.idx],
+					cat,
+				)
+				sumZh := fmt.Sprintf("连续 %d 轮与 %s 平时表现不符", len(affected), firstInfo.identity.CanonicalLabel)
+				sumEn := fmt.Sprintf("%d turns diverged from typical %s behavior", len(affected), firstInfo.identity.CanonicalLabel)
+				if suspectedTarget != "" {
+					sumZh = fmt.Sprintf("%s 连续 %d 轮表现接近 %s", firstInfo.identity.CanonicalLabel, len(affected), suspectedTarget)
+					sumEn = fmt.Sprintf("%s behaved like %s for %d turns", firstInfo.identity.CanonicalLabel, suspectedTarget, len(affected))
+				}
 				events = append(events, AGRoutingEvent{
-					Severity:          AGRoutingSeveritySuspected,
-					Kind:              AGRoutingTelemetryDrift,
-					TurnIndex:         firstInfo.idx + 1,
-					AffectedTurns:     affected,
-					AnchorTimestampMs: orderedTs[firstInfo.idx],
-					ModelKey:          firstInfo.identity.BaselineKey,
-					SummaryZh:         fmt.Sprintf("疑似暗路由漂移：连续 %d 轮偏离 %s 基线", len(affected), firstInfo.identity.CanonicalLabel),
-					SummaryEn:         fmt.Sprintf("Suspected routing drift: %d turns diverged from %s baseline", len(affected), firstInfo.identity.CanonicalLabel),
-					DetailZh:          strings.Join(detailZhParts, " · "),
-					DetailEn:          strings.Join(detailEnParts, " · "),
-					WithCacheCliff:    cliffPtr,
+					Severity:             AGRoutingSeveritySuspected,
+					Kind:                 AGRoutingTelemetryDrift,
+					TurnIndex:            firstInfo.idx + 1,
+					AffectedTurns:        affected,
+					AnchorTimestampMs:    orderedTs[firstInfo.idx],
+					ModelKey:             firstInfo.identity.BaselineKey,
+					SummaryZh:            sumZh,
+					SummaryEn:            sumEn,
+					DetailZh:             strings.Join(detailZhParts, " · "),
+					DetailEn:             strings.Join(detailEnParts, " · "),
+					WithCacheCliff:       cliffPtr,
+					SuspectedTargetModel: suspectedTarget,
 				})
 				mergedStart, mergedEnd, bestStats = -1, -1, nil
 			}
@@ -884,21 +1139,14 @@ func AnalyzeAGSessionRouting(
 				if mergedStart < 0 {
 					mergedStart = w
 					mergedEnd = w + 2
-					var wt, bt, wf, bf float64
-					if winTps != nil && base.tpsP50 != nil {
-						wt, bt = *winTps, *base.tpsP50
-					}
-					if winTtft != nil && base.ttftP50 != nil {
-						wf, bf = *winTtft, *base.ttftP50
-					}
 					bestStats = &driftWinStats{
 						winThink:    winThink,
 						baseThink:   *base.thinkP50,
-						winTps:      wt,
-						baseTps:     bt,
+						winTps:      winTps,
+						baseTps:     base.tpsP50,
 						speedSpiked: speedSpiked,
-						winTtft:     wf,
-						baseTtft:    bf,
+						winTtft:     winTtft,
+						baseTtft:    base.ttftP50,
 						ttftDropped: ttftDropped,
 					}
 				} else if w <= mergedEnd+1 {
@@ -907,21 +1155,14 @@ func AnalyzeAGSessionRouting(
 					emitMerged()
 					mergedStart = w
 					mergedEnd = w + 2
-					var wt, bt, wf, bf float64
-					if winTps != nil && base.tpsP50 != nil {
-						wt, bt = *winTps, *base.tpsP50
-					}
-					if winTtft != nil && base.ttftP50 != nil {
-						wf, bf = *winTtft, *base.ttftP50
-					}
 					bestStats = &driftWinStats{
 						winThink:    winThink,
 						baseThink:   *base.thinkP50,
-						winTps:      wt,
-						baseTps:     bt,
+						winTps:      winTps,
+						baseTps:     base.tpsP50,
 						speedSpiked: speedSpiked,
-						winTtft:     wf,
-						baseTtft:    bf,
+						winTtft:     winTtft,
+						baseTtft:    base.ttftP50,
 						ttftDropped: ttftDropped,
 					}
 				}
@@ -970,7 +1211,7 @@ func AnalyzeAGSessionRouting(
 				tkVal = *thinkPtr
 			}
 			var tpsPtr, ttftPtr *float64
-			if ordered[i].StreamingMs >= 300 {
+			if ordered[i].StreamingMs >= 1000 {
 				rate := float64(outTok) / (float64(ordered[i].StreamingMs) / 1000.0)
 				if !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 0 && rate <= agMaxRealisticTps {
 					tpsPtr = &rate
@@ -1107,6 +1348,140 @@ func summarizeAGDashboardRouting(sessions []agRoutingSessionSummaryInput, nowMs 
 	}
 }
 
+// AGRoutingEventKey returns the stable event identity key shared across notification dedup and UI read state.
+func AGRoutingEventKey(conversationID string, ev AGRoutingEvent) string {
+	return fmt.Sprintf("v%d|%s|%s|%d|%s",
+		agRoutingRuleVersion,
+		conversationID,
+		string(ev.Kind),
+		ev.AnchorTimestampMs,
+		ev.ModelKey,
+	)
+}
+
+// UnreadAGDashboardRoutingSummary filters 24h dashboard anomalies strictly by unread event keys.
+func UnreadAGDashboardRoutingSummary(candidates []AGRoutingAlertCandidate, readKeys map[string]bool, nowMs int64) AGUnreadDashboardRoutingSummary {
+	cutoffMs := nowMs - agSummaryRecentWindowMs
+	var hardCnt, suspCnt int
+	affected := map[string]bool{}
+	var best *AGRoutingAlertCandidate
+	var unreadKeys []string
+	seenKeys := map[string]bool{}
+
+	for i := range candidates {
+		cand := candidates[i]
+		ev := cand.Event
+		if ev.Severity != AGRoutingSeverityHard && ev.Severity != AGRoutingSeveritySuspected {
+			continue
+		}
+		if ev.AnchorTimestampMs < cutoffMs {
+			continue
+		}
+		key := AGRoutingEventKey(cand.ConversationID, ev)
+		if readKeys[key] {
+			continue
+		}
+		if ev.Severity == AGRoutingSeverityHard {
+			hardCnt++
+		} else {
+			suspCnt++
+		}
+		affected[cand.ConversationID] = true
+		if !seenKeys[key] {
+			seenKeys[key] = true
+			unreadKeys = append(unreadKeys, key)
+		}
+		if best == nil {
+			cp := cand
+			best = &cp
+		} else {
+			cp := ev.Severity.priority()
+			bp := best.Event.Severity.priority()
+			if cp > bp ||
+				(cp == bp && ev.AnchorTimestampMs > best.Event.AnchorTimestampMs) ||
+				(cp == bp && ev.AnchorTimestampMs == best.Event.AnchorTimestampMs && ev.TurnIndex >= best.Event.TurnIndex) {
+				cpCand := cand
+				best = &cpCand
+			}
+		}
+	}
+
+	status := AGRoutingOK
+	if hardCnt > 0 {
+		status = AGRoutingHard
+	} else if suspCnt > 0 {
+		status = AGRoutingSuspected
+	}
+	summary := AGDashboardRoutingSummary{
+		Status:               status,
+		HardCount:            hardCnt,
+		SuspectedCount:       suspCnt,
+		AffectedSessionCount: len(affected),
+	}
+	if best != nil {
+		summary.LatestSessionID = best.ConversationID
+		summary.LatestSessionTitle = best.Title
+		evCopy := best.Event
+		summary.LatestAnomaly = &evCopy
+	}
+	return AGUnreadDashboardRoutingSummary{
+		Summary:         summary,
+		UnreadEventKeys: unreadKeys,
+	}
+}
+
+// UnreadAGSessionRoutingHealth projects unread routing health for a single session.
+func UnreadAGSessionRoutingHealth(conversationID string, events []AGRoutingEvent, readKeys map[string]bool, cutoffMs *int64, evidenceRevision string) *AGSessionRoutingHealth {
+	var hardCnt, suspCnt int
+	var latestHard, latestSusp *AGRoutingEvent
+	for i := range events {
+		ev := events[i]
+		if ev.Severity != AGRoutingSeverityHard && ev.Severity != AGRoutingSeveritySuspected {
+			continue
+		}
+		if cutoffMs != nil && ev.AnchorTimestampMs < *cutoffMs {
+			continue
+		}
+		key := AGRoutingEventKey(conversationID, ev)
+		if readKeys[key] {
+			continue
+		}
+		if ev.Severity == AGRoutingSeverityHard {
+			hardCnt++
+			if latestHard == nil || ev.AnchorTimestampMs > latestHard.AnchorTimestampMs ||
+				(ev.AnchorTimestampMs == latestHard.AnchorTimestampMs && ev.TurnIndex >= latestHard.TurnIndex) {
+				cp := ev
+				latestHard = &cp
+			}
+		} else {
+			suspCnt++
+			if latestSusp == nil || ev.AnchorTimestampMs > latestSusp.AnchorTimestampMs ||
+				(ev.AnchorTimestampMs == latestSusp.AnchorTimestampMs && ev.TurnIndex >= latestSusp.TurnIndex) {
+				cp := ev
+				latestSusp = &cp
+			}
+		}
+	}
+	if hardCnt == 0 && suspCnt == 0 {
+		return nil
+	}
+	status := AGRoutingSuspected
+	if hardCnt > 0 {
+		status = AGRoutingHard
+	}
+	latest := latestHard
+	if latest == nil {
+		latest = latestSusp
+	}
+	return &AGSessionRoutingHealth{
+		Status:           status,
+		HardCount:        hardCnt,
+		SuspectedCount:   suspCnt,
+		LatestAnomaly:    latest,
+		EvidenceRevision: evidenceRevision,
+	}
+}
+
 func analyzeAGAllSessionsRouting(
 	records []AGTranscriptRecord,
 	evidenceByConv map[string]map[AGTurnEvidenceKey]AGTurnTelemetryEvidence,
@@ -1114,11 +1489,15 @@ func analyzeAGAllSessionsRouting(
 	evidenceRevision int,
 	titles map[string]string,
 	now time.Time,
-) (*AGDashboardRoutingSummary, map[string]AGSessionRoutingHealth, []AGRoutingAlertCandidate) {
+	cat *AGCompiledCatalog,
+) (*AGDashboardRoutingSummary, []AGRoutingAlertCandidate, map[string]AGSessionRoutingHealth, map[string][]AGRoutingEvent, []AGRoutingAlertCandidate) {
 	if len(records) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
-	baselineIdx := BuildAGModelBaselineIndex(records, evidenceByConv, now)
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
+	baselineIdx := BuildAGModelBaselineIndexWithCatalog(records, evidenceByConv, now, cat)
 	byConv := map[string][]AGTranscriptRecord{}
 	lastTs := map[string]int64{}
 	for _, r := range records {
@@ -1139,8 +1518,12 @@ func analyzeAGAllSessionsRouting(
 	sort.Strings(convIDs)
 
 	healthByConv := make(map[string]AGSessionRoutingHealth, len(convIDs))
+	eventsByConv := make(map[string][]AGRoutingEvent, len(convIDs))
 	var summaryInputs []agRoutingSessionSummaryInput
-	var candidates []AGRoutingAlertCandidate
+	var recentAnomalies []AGRoutingAlertCandidate
+	var hardCandidates []AGRoutingAlertCandidate
+	nowMs := now.UnixNano() / 1e6
+	cutoff24h := nowMs - agSummaryRecentWindowMs
 
 	for _, cid := range convIDs {
 		recs := byConv[cid]
@@ -1152,7 +1535,7 @@ func analyzeAGAllSessionsRouting(
 		if switchSignalsByConv != nil {
 			sigMap = switchSignalsByConv[cid]
 		}
-		res := AnalyzeAGSessionRouting(cid, recs, evMap, sigMap, baselineIdx, evidenceRevision)
+		res := AnalyzeAGSessionRoutingWithCatalog(cid, recs, evMap, sigMap, baselineIdx, evidenceRevision, cat)
 		healthByConv[cid] = res.Health
 		title := strings.TrimSpace(titles[cid])
 		summaryInputs = append(summaryInputs, agRoutingSessionSummaryInput{
@@ -1161,27 +1544,40 @@ func analyzeAGAllSessionsRouting(
 			LastUpdatedMs:  lastTs[cid],
 			Health:         res.Health,
 		})
+		var sessAnomalies []AGRoutingEvent
 		for _, ev := range res.Events {
+			if ev.Severity == AGRoutingSeverityHard || ev.Severity == AGRoutingSeveritySuspected {
+				sessAnomalies = append(sessAnomalies, ev)
+				if ev.AnchorTimestampMs >= cutoff24h {
+					recentAnomalies = append(recentAnomalies, AGRoutingAlertCandidate{
+						ConversationID: cid,
+						Title:          title,
+						Event:          ev,
+					})
+				}
+			}
 			if ev.Severity == AGRoutingSeverityHard {
-				candidates = append(candidates, AGRoutingAlertCandidate{
+				hardCandidates = append(hardCandidates, AGRoutingAlertCandidate{
 					ConversationID: cid,
 					Title:          title,
 					Event:          ev,
 				})
 			}
 		}
+		if len(sessAnomalies) > 0 {
+			eventsByConv[cid] = sessAnomalies
+		}
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Event.AnchorTimestampMs != candidates[j].Event.AnchorTimestampMs {
-			return candidates[i].Event.AnchorTimestampMs < candidates[j].Event.AnchorTimestampMs
+	sort.Slice(hardCandidates, func(i, j int) bool {
+		if hardCandidates[i].Event.AnchorTimestampMs != hardCandidates[j].Event.AnchorTimestampMs {
+			return hardCandidates[i].Event.AnchorTimestampMs < hardCandidates[j].Event.AnchorTimestampMs
 		}
-		if candidates[i].ConversationID != candidates[j].ConversationID {
-			return candidates[i].ConversationID < candidates[j].ConversationID
+		if hardCandidates[i].ConversationID != hardCandidates[j].ConversationID {
+			return hardCandidates[i].ConversationID < hardCandidates[j].ConversationID
 		}
-		return candidates[i].Event.TurnIndex < candidates[j].Event.TurnIndex
+		return hardCandidates[i].Event.TurnIndex < hardCandidates[j].Event.TurnIndex
 	})
 
-	nowMs := now.UnixNano() / 1e6
-	return summarizeAGDashboardRouting(summaryInputs, nowMs), healthByConv, candidates
+	return summarizeAGDashboardRouting(summaryInputs, nowMs), recentAnomalies, healthByConv, eventsByConv, hardCandidates
 }

@@ -246,17 +246,23 @@ const (
 )
 
 type AGRoutingEvent struct {
-	Severity          AGRoutingEventSeverity `json:"severity"`
-	Kind              AGRoutingEventKind     `json:"kind"`
-	TurnIndex         int                    `json:"turnIndex"`
-	AffectedTurns     []int                  `json:"affectedTurns"`
-	AnchorTimestampMs int64                  `json:"anchorTimestampMs"`
-	ModelKey          string                 `json:"modelKey"`
-	SummaryZh         string                 `json:"summaryZh"`
-	SummaryEn         string                 `json:"summaryEn"`
-	DetailZh          string                 `json:"detailZh,omitempty"`
-	DetailEn          string                 `json:"detailEn,omitempty"`
-	WithCacheCliff    *bool                  `json:"withCacheCliff,omitempty"`
+	Severity             AGRoutingEventSeverity `json:"severity"`
+	Kind                 AGRoutingEventKind     `json:"kind"`
+	TurnIndex            int                    `json:"turnIndex"`
+	AffectedTurns        []int                  `json:"affectedTurns"`
+	AnchorTimestampMs    int64                  `json:"anchorTimestampMs"`
+	ModelKey             string                 `json:"modelKey"`
+	SummaryZh            string                 `json:"summaryZh"`
+	SummaryEn            string                 `json:"summaryEn"`
+	DetailZh             string                 `json:"detailZh,omitempty"`
+	DetailEn             string                 `json:"detailEn,omitempty"`
+	WithCacheCliff       *bool                  `json:"withCacheCliff,omitempty"`
+	SuspectedTargetModel string                 `json:"suspectedTargetModel,omitempty"`
+}
+
+type AGUnreadDashboardRoutingSummary struct {
+	Summary         AGDashboardRoutingSummary
+	UnreadEventKeys []string
 }
 
 type AGRoutingHealthStatus string
@@ -350,7 +356,9 @@ type AGLocalUsageReport struct {
 	Trailing7dCostUSD          float64
 	Trailing7dTokens           int64
 	RoutingSummary             *AGDashboardRoutingSummary
+	RecentRoutingAnomalies     []AGRoutingAlertCandidate
 	SessionRoutingHealth       map[string]AGSessionRoutingHealth
+	SessionRoutingEvents       map[string][]AGRoutingEvent
 	HardRoutingAlertCandidates []AGRoutingAlertCandidate
 }
 

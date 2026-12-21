@@ -80,6 +80,7 @@ type agRawStatusRow struct {
 	killed     int
 	depth      int
 	parentID   string
+	rawSource  string
 	modAt      *time.Time
 	modRawTime string
 }
@@ -246,7 +247,7 @@ func (d *AGRunningAgentDetector) loadRawTopologyRowsLocked(rawPath string) ([]AG
 }
 
 func queryAGRawStatusRows(dbPath string) ([]agRawStatusRow, agDBReadStatus) {
-	db, err := sql.Open("sqlite", sqliteReadOnlyBusyURI(dbPath, 200))
+	db, err := sql.Open("sqlite", sqliteReadOnlyBusyURI(dbPath, 500))
 	if err != nil {
 		if isSQLiteBusyErr(err) {
 			return nil, agDBBusy
@@ -268,11 +269,45 @@ func queryAGRawStatusRows(dbPath string) ([]agRawStatusRow, agDBReadStatus) {
 	}
 	defer tx.Rollback()
 
-	const query = `
+	infoRows, err := tx.QueryContext(ctx, `PRAGMA table_info(conversation_summaries);`)
+	if err != nil {
+		if isSQLiteBusyErr(err) {
+			return nil, agDBBusy
+		}
+		return nil, agDBUnavailable
+	}
+	cols := map[string]bool{}
+	for infoRows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := infoRows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err == nil {
+			cols[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+	}
+	infoErr := infoRows.Err()
+	_ = infoRows.Close()
+	if infoErr != nil {
+		if isSQLiteBusyErr(infoErr) {
+			return nil, agDBBusy
+		}
+		return nil, agDBUnavailable
+	}
+	hasSource := cols["source"]
+
+	query := `
 		SELECT conversation_id, COALESCE(title, ''), COALESCE(status, ''), COALESCE(killed, 0),
 		       COALESCE(nesting_depth, 0), COALESCE(parent_conversation_id, ''), COALESCE(last_modified_time, '')
 		FROM conversation_summaries
 	`
+	if hasSource {
+		query = `
+			SELECT conversation_id, COALESCE(title, ''), COALESCE(status, ''), COALESCE(killed, 0),
+			       COALESCE(nesting_depth, 0), COALESCE(parent_conversation_id, ''), COALESCE(last_modified_time, ''), COALESCE(source, '')
+			FROM conversation_summaries
+		`
+	}
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		if isSQLiteBusyErr(err) {
@@ -284,10 +319,16 @@ func queryAGRawStatusRows(dbPath string) ([]agRawStatusRow, agDBReadStatus) {
 
 	var collected []agRawStatusRow
 	for rows.Next() {
-		var id, title, status, parentID, rawTime string
+		var id, title, status, parentID, rawTime, rawSource string
 		var killed, depth int
-		if err := rows.Scan(&id, &title, &status, &killed, &depth, &parentID, &rawTime); err != nil {
-			continue
+		if hasSource {
+			if err := rows.Scan(&id, &title, &status, &killed, &depth, &parentID, &rawTime, &rawSource); err != nil {
+				continue
+			}
+		} else {
+			if err := rows.Scan(&id, &title, &status, &killed, &depth, &parentID, &rawTime); err != nil {
+				continue
+			}
 		}
 		id = strings.TrimSpace(id)
 		if id == "" {
@@ -304,6 +345,7 @@ func queryAGRawStatusRows(dbPath string) ([]agRawStatusRow, agDBReadStatus) {
 			killed:     killed,
 			depth:      max(0, depth),
 			parentID:   strings.TrimSpace(parentID),
+			rawSource:  strings.TrimSpace(rawSource),
 			modAt:      modPtr,
 			modRawTime: rawTime,
 		})
@@ -318,7 +360,7 @@ func queryAGRawStatusRows(dbPath string) ([]agRawStatusRow, agDBReadStatus) {
 }
 
 func queryAGRawTopologyRows(dbPath string) ([]AGRawTopologyRow, agDBReadStatus) {
-	db, err := sql.Open("sqlite", sqliteReadOnlyBusyURI(dbPath, 200))
+	db, err := sql.Open("sqlite", sqliteReadOnlyBusyURI(dbPath, 500))
 	if err != nil {
 		if isSQLiteBusyErr(err) {
 			return nil, agDBBusy
@@ -421,6 +463,10 @@ func buildAGRunningAgentsFromRaw(rawRows []agRawStatusRow, source AGRunningAgent
 	var collected []agRawStatusRow
 	for _, r := range rawRows {
 		if r.status != "CASCADE_RUN_STATUS_RUNNING" || r.killed != 0 {
+			continue
+		}
+		// Exclude mirrored CLI trajectories from Desktop running count to prevent double counting.
+		if source == AGAgentDesktop && r.rawSource == "CORTEX_TRAJECTORY_SOURCE_CLI" {
 			continue
 		}
 		if r.modAt == nil || r.modAt.Before(cutoff) {
@@ -611,6 +657,92 @@ func (d *AGRunningAgentDetector) DetectMulti(
 		CLIAgents:      cliAgents,
 		ExternalAgents: externalAgents,
 	}
+}
+
+// LoadKnownTitles returns known non-empty conversation titles across desktop, CLI, and external
+// summary DBs using the signature-validated status cache (zero extra SQLite opens when unchanged).
+func (d *AGRunningAgentDetector) LoadKnownTitles(desktopDBPaths []string, cliDBPath string, additionalDBPaths []string) map[string]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	titles := map[string]string{}
+	seen := map[string]bool{}
+	scan := func(rawPath string) {
+		canon, ok := CanonicalizeAGPath(rawPath)
+		if !ok {
+			return
+		}
+		k := AGPathKey(canon)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		rows, hit := d.loadRawStatusRowsLocked(canon)
+		if !hit {
+			return
+		}
+		for _, r := range rows {
+			if r.title != "" && titles[r.id] == "" {
+				titles[r.id] = r.title
+			}
+		}
+	}
+	for _, p := range desktopDBPaths {
+		scan(p)
+	}
+	if strings.TrimSpace(cliDBPath) != "" {
+		scan(cliDBPath)
+	}
+	for _, p := range additionalDBPaths {
+		scan(p)
+	}
+	return titles
+}
+
+// MergeAGDerivedParentRows backfills missing parent edges from `trajectory_type = 22` derived
+// conversation DBs without overwriting any existing non-empty parent_conversation_id.
+func MergeAGDerivedParentRows(liveRows []AGRawTopologyRow, derivedParentByConv map[string]string) []AGRawTopologyRow {
+	if len(derivedParentByConv) == 0 {
+		return liveRows
+	}
+	indexByID := make(map[string]int, len(liveRows))
+	merged := make([]AGRawTopologyRow, len(liveRows))
+	copy(merged, liveRows)
+	for i, row := range merged {
+		if _, exists := indexByID[row.ConversationID]; !exists {
+			indexByID[row.ConversationID] = i
+		}
+	}
+
+	cids := make([]string, 0, len(derivedParentByConv))
+	for cid := range derivedParentByConv {
+		cids = append(cids, cid)
+	}
+	sort.Strings(cids)
+
+	for _, cid := range cids {
+		parentID := strings.TrimSpace(derivedParentByConv[cid])
+		if parentID == "" || strings.EqualFold(parentID, cid) {
+			continue
+		}
+		if idx, exists := indexByID[cid]; exists {
+			if strings.TrimSpace(merged[idx].ParentConversationID) != "" {
+				continue
+			}
+			merged[idx].ParentConversationID = parentID
+			if merged[idx].NestingDepth < 1 {
+				merged[idx].NestingDepth = 1
+			}
+			continue
+		}
+		indexByID[cid] = len(merged)
+		merged = append(merged, AGRawTopologyRow{
+			ConversationID:       cid,
+			ParentConversationID: parentID,
+			NestingDepth:         1,
+		})
+	}
+	return merged
 }
 
 // DetectAGRunningAgents performs a stateless one-shot read-only query.

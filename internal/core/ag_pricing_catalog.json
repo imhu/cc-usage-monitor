@@ -1,0 +1,719 @@
+{
+  "version": 1,
+  "revision": 2,
+  "cutoffs": {
+    "dec2026": "2026-12-01T00:00:00Z",
+    "jan2027": "2027-01-01T00:00:00Z"
+  },
+  "leadingNoise": ["models", "publishers", "google", "anthropic", "openai", "orchestrator"],
+  "trailingNoise": [
+    "n", "minimal", "low", "medium", "med", "high", "xhigh",
+    "extra", "max", "thinking", "tiered", "orchestrator", "latest", "preview"
+  ],
+  "gemini4Keywords": ["neon", "hydrogen", "carbon", "argon", "helium"],
+  "gemini4Codenames": {
+    "neon": "gemini 4 neon",
+    "gemini neon": "gemini 4 neon",
+    "hydrogen": "gemini 4 hydrogen",
+    "gemini hydrogen": "gemini 4 hydrogen",
+    "helium": "gemini 4 helium",
+    "gemini helium": "gemini 4 helium",
+    "carbon": "gemini 4 carbon",
+    "gemini carbon": "gemini 4 carbon",
+    "argon": "gemini 4 argon",
+    "gemini argon": "gemini 4 argon",
+    "argon trial": "gemini 4 argon trial",
+    "gemini argon trial": "gemini 4 argon trial"
+  },
+  "modelEnums": {
+    "342": "GPT-OSS 120B (Medium)",
+    "1016": "Gemini 3.1 Pro (High)",
+    "1026": "Claude Opus 4.6 (Thinking)",
+    "1035": "Claude Sonnet 4.6 (Thinking)",
+    "1071": "Gemini 3.6 Flash (High)",
+    "1132": "Gemini 3.5 Flash (High)",
+    "1298": "Gemini 3.7 Flash",
+    "1318": "Gemini 3.8 Flash",
+    "1319": "Gemini 3.8 Flash (Medium)",
+    "1320": "Gemini 3.8 Flash",
+    "1401": "Claude Opus 5.5 (Medium)",
+    "1402": "Claude Opus 5.5 (High)",
+    "1417": "Gemini 4 Argon (High)",
+    "1418": "Gemini 4 Argon (Medium)",
+    "1419": "Gemini 4 Argon (Low)",
+    "1427": "Gemini 4 Carbon (High)",
+    "1437": "Gemini 4 Carbon (Medium)",
+    "1525": "Gemini 4 Hydrogen (High)",
+    "1526": "Gemini 4 Hydrogen (Medium)",
+    "1528": "Gemini 4 Hydrogen (XHigh)",
+    "1530": "Gemini 4 Hydrogen (High)",
+    "1531": "Gemini 4 Hydrogen (XHigh)",
+    "1532": "Gemini 4 Neon (High)",
+    "1533": "Gemini 4 Neon (Medium)",
+    "1535": "Gemini 4 Neon (XHigh)",
+    "1537": "Orchestrator (Neon)",
+    "1559": "Gemini Helium (XHigh)",
+    "1667": "Orchestrator (Carbon)",
+    "1668": "Orchestrator (Argon)",
+    "1669": "Gemini 4 Hydrogen (Orchestrator)"
+  },
+  "routingFamilies": [
+    {
+      "family": "gemini-4-neon",
+      "label": "Gemini 4 Neon",
+      "tierGroup": "gemini",
+      "familyRank": 600,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 4 neon", "gemini neon"],
+      "orchestratorShortKeys": ["neon"]
+    },
+    {
+      "family": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "tierGroup": "gemini",
+      "familyRank": 500,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 4 carbon", "gemini carbon"],
+      "orchestratorShortKeys": ["carbon"]
+    },
+    {
+      "family": "gemini-4-argon",
+      "label": "Gemini 4 Argon",
+      "tierGroup": "gemini",
+      "familyRank": 450,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 4 argon", "gemini argon"],
+      "orchestratorShortKeys": ["argon"]
+    },
+    {
+      "family": "gemini-4-helium",
+      "label": "Gemini Helium",
+      "tierGroup": "gemini",
+      "familyRank": 420,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 4 helium", "gemini helium"],
+      "orchestratorShortKeys": ["helium"]
+    },
+    {
+      "family": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
+      "tierGroup": "gemini",
+      "familyRank": 400,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 4 hydrogen", "gemini hydrogen"],
+      "orchestratorShortKeys": ["hydrogen"]
+    },
+    {
+      "family": "gemini-3.1-pro",
+      "label": "Gemini 3.1 Pro",
+      "tierGroup": "gemini",
+      "familyRank": 360,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 3.1 pro", "gemini 3 1 pro"]
+    },
+    {
+      "family": "gemini-3-pro",
+      "label": "Gemini 3 Pro",
+      "tierGroup": "gemini",
+      "familyRank": 350,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 3 pro"]
+    },
+    {
+      "family": "gemini-2.5-pro",
+      "label": "Gemini 2.5 Pro",
+      "tierGroup": "gemini",
+      "familyRank": 320,
+      "reasoningByDefault": true,
+      "matchKeys": ["gemini 2.5 pro", "gemini 2 5 pro"]
+    },
+    {
+      "family": "gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 230,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.8 flash", "gemini 3 8 flash"]
+    },
+    {
+      "family": "gemini-3.7-flash",
+      "label": "Gemini 3.7 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 220,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.7 flash", "gemini 3 7 flash"]
+    },
+    {
+      "family": "gemini-3.6-flash",
+      "label": "Gemini 3.6 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 210,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.6 flash", "gemini 3 6 flash"]
+    },
+    {
+      "family": "gemini-3.5-flash",
+      "label": "Gemini 3.5 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 200,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.5 flash", "gemini 3 5 flash"]
+    },
+    {
+      "family": "gemini-3-flash",
+      "label": "Gemini 3 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 190,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3 flash"]
+    },
+    {
+      "family": "gemini-2.5-flash",
+      "label": "Gemini 2.5 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 180,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 2.5 flash", "gemini 2 5 flash"]
+    },
+    {
+      "family": "model-tier-flash",
+      "label": "Flash",
+      "tierGroup": "gemini",
+      "familyRank": 180,
+      "reasoningByDefault": false,
+      "matchKeys": ["model tier flash"]
+    },
+    {
+      "family": "gemini-3.5-flash-lite",
+      "label": "Gemini 3.5 Flash Lite",
+      "tierGroup": "gemini",
+      "familyRank": 120,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.5 flash lite", "gemini 3 5 flash lite"]
+    },
+    {
+      "family": "gemini-3.1-flash-lite",
+      "label": "Gemini 3.1 Flash Lite",
+      "tierGroup": "gemini",
+      "familyRank": 110,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 3.1 flash lite", "gemini 3 1 flash lite"]
+    },
+    {
+      "family": "gemini-2.5-flash-lite",
+      "label": "Gemini 2.5 Flash Lite",
+      "tierGroup": "gemini",
+      "familyRank": 100,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 2.5 flash lite", "gemini 2 5 flash lite"]
+    },
+    {
+      "family": "gemini-2.0-flash",
+      "label": "Gemini 2.0 Flash",
+      "tierGroup": "gemini",
+      "familyRank": 90,
+      "reasoningByDefault": false,
+      "matchKeys": ["gemini 2.0 flash", "gemini 2 0 flash"]
+    },
+    {
+      "family": "model-tier-flash-lite",
+      "label": "Flash Lite",
+      "tierGroup": "gemini",
+      "familyRank": 100,
+      "reasoningByDefault": false,
+      "matchKeys": ["model tier flash lite"]
+    },
+    {
+      "family": "claude-opus-5.5",
+      "label": "Claude Opus 5.5",
+      "tierGroup": "claude",
+      "familyRank": 600,
+      "reasoningByDefault": true,
+      "matchKeys": ["claude opus 5.5", "claude opus 5 5", "claude 5.5 opus", "claude 5 5 opus"]
+    },
+    {
+      "family": "claude-opus-4.6",
+      "label": "Claude Opus 4.6",
+      "tierGroup": "claude",
+      "familyRank": 520,
+      "reasoningByDefault": true,
+      "matchKeys": ["claude opus 4.6", "claude opus 4 6", "claude 4.6 opus", "claude 4 6 opus"]
+    },
+    {
+      "family": "claude-opus-4.5",
+      "label": "Claude Opus 4.5",
+      "tierGroup": "claude",
+      "familyRank": 510,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude opus 4.5", "claude opus 4 5", "claude 4.5 opus", "claude 4 5 opus"]
+    },
+    {
+      "family": "claude-opus-4",
+      "label": "Claude Opus 4",
+      "tierGroup": "claude",
+      "familyRank": 500,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude opus 4", "claude 4 opus"]
+    },
+    {
+      "family": "claude-sonnet-4.6",
+      "label": "Claude Sonnet 4.6",
+      "tierGroup": "claude",
+      "familyRank": 340,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude sonnet 4.6", "claude sonnet 4 6", "claude 4.6 sonnet", "claude 4 6 sonnet"]
+    },
+    {
+      "family": "claude-sonnet-4.5",
+      "label": "Claude Sonnet 4.5",
+      "tierGroup": "claude",
+      "familyRank": 330,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude sonnet 4.5", "claude sonnet 4 5", "claude 4.5 sonnet", "claude 4 5 sonnet"]
+    },
+    {
+      "family": "claude-sonnet-4",
+      "label": "Claude Sonnet 4",
+      "tierGroup": "claude",
+      "familyRank": 320,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude sonnet 4", "claude 4 sonnet"]
+    },
+    {
+      "family": "claude-sonnet-3.7",
+      "label": "Claude Sonnet 3.7",
+      "tierGroup": "claude",
+      "familyRank": 310,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude sonnet 3.7", "claude sonnet 3 7", "claude 3.7 sonnet", "claude 3 7 sonnet"]
+    },
+    {
+      "family": "claude-sonnet-3.5",
+      "label": "Claude Sonnet 3.5",
+      "tierGroup": "claude",
+      "familyRank": 300,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude sonnet 3.5", "claude sonnet 3 5", "claude 3.5 sonnet", "claude 3 5 sonnet"]
+    },
+    {
+      "family": "claude-haiku-4.5",
+      "label": "Claude Haiku 4.5",
+      "tierGroup": "claude",
+      "familyRank": 120,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude haiku 4.5", "claude haiku 4 5", "claude 4.5 haiku", "claude 4 5 haiku"]
+    },
+    {
+      "family": "claude-haiku-3.5",
+      "label": "Claude Haiku 3.5",
+      "tierGroup": "claude",
+      "familyRank": 100,
+      "reasoningByDefault": false,
+      "matchKeys": ["claude haiku 3.5", "claude haiku 3 5", "claude 3.5 haiku", "claude 3 5 haiku"]
+    },
+    {
+      "family": "gpt-oss-120b",
+      "label": "GPT-OSS 120B",
+      "tierGroup": "openai",
+      "familyRank": 300,
+      "reasoningByDefault": false,
+      "matchKeys": ["gpt oss 120b"]
+    },
+    {
+      "family": "gpt-5.4",
+      "label": "GPT-5.4",
+      "tierGroup": "openai",
+      "familyRank": 540,
+      "reasoningByDefault": true,
+      "matchKeys": ["gpt 5.4", "gpt 5 4"]
+    },
+    {
+      "family": "gpt-5.3",
+      "label": "GPT-5.3",
+      "tierGroup": "openai",
+      "familyRank": 530,
+      "reasoningByDefault": true,
+      "matchKeys": ["gpt 5.3", "gpt 5 3", "gpt 5.3 codex"]
+    },
+    {
+      "family": "gpt-5.2",
+      "label": "GPT-5.2",
+      "tierGroup": "openai",
+      "familyRank": 520,
+      "reasoningByDefault": true,
+      "matchKeys": ["gpt 5.2", "gpt 5 2", "gpt 5.2 codex"]
+    },
+    {
+      "family": "gpt-5.1",
+      "label": "GPT-5.1",
+      "tierGroup": "openai",
+      "familyRank": 510,
+      "reasoningByDefault": true,
+      "matchKeys": ["gpt 5.1", "gpt 5 1", "gpt 5.1 codex"]
+    },
+    {
+      "family": "gpt-5",
+      "label": "GPT-5",
+      "tierGroup": "openai",
+      "familyRank": 500,
+      "reasoningByDefault": true,
+      "matchKeys": ["gpt 5", "gpt 5 codex"]
+    },
+    {
+      "family": "gpt-4.1",
+      "label": "GPT-4.1",
+      "tierGroup": "openai",
+      "familyRank": 350,
+      "reasoningByDefault": false,
+      "matchKeys": ["gpt 4.1", "gpt 4 1"]
+    },
+    {
+      "family": "gpt-4o",
+      "label": "GPT-4o",
+      "tierGroup": "openai",
+      "familyRank": 300,
+      "reasoningByDefault": false,
+      "matchKeys": ["gpt 4o"]
+    },
+    {
+      "family": "o3-pro",
+      "label": "o3 Pro",
+      "tierGroup": "openai",
+      "familyRank": 550,
+      "reasoningByDefault": true,
+      "matchKeys": ["o3 pro"]
+    },
+    {
+      "family": "o3",
+      "label": "o3",
+      "tierGroup": "openai",
+      "familyRank": 500,
+      "reasoningByDefault": true,
+      "matchKeys": ["o3"]
+    },
+    {
+      "family": "o4-mini",
+      "label": "o4-mini",
+      "tierGroup": "openai",
+      "familyRank": 360,
+      "reasoningByDefault": true,
+      "matchKeys": ["o4 mini"]
+    },
+    {
+      "family": "o3-mini",
+      "label": "o3-mini",
+      "tierGroup": "openai",
+      "familyRank": 350,
+      "reasoningByDefault": true,
+      "matchKeys": ["o3 mini"]
+    },
+    {
+      "family": "o1",
+      "label": "o1",
+      "tierGroup": "openai",
+      "familyRank": 480,
+      "reasoningByDefault": true,
+      "matchKeys": ["o1"]
+    }
+  ],
+  "rules": [
+    {
+      "id": "gemini-4-neon",
+      "match": { "anyContains": ["gemini 4 neon", "gemini neon"] },
+      "price": { "inputPerMillion": 3.0, "cacheReadPerMillion": 0.15, "outputPerMillion": 15.0 }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "match": { "anyContains": ["gemini 4 hydrogen", "gemini hydrogen"] },
+      "price": { "inputPerMillion": 1.5, "cacheReadPerMillion": 0.075, "outputPerMillion": 7.5 }
+    },
+    {
+      "id": "gemini-4-helium",
+      "match": { "anyContains": ["gemini 4 helium", "gemini helium"] },
+      "price": { "inputPerMillion": 1.5, "cacheReadPerMillion": 0.075, "outputPerMillion": 7.5 }
+    },
+    {
+      "id": "gemini-4-carbon-argon",
+      "match": { "anyPrefix": ["gemini 4 carbon", "gemini 4 argon", "gemini carbon", "gemini argon"] },
+      "cutoff": "dec2026",
+      "priceBefore": { "inputPerMillion": 2.0, "cacheReadPerMillion": 0.1, "outputPerMillion": 10.0 },
+      "priceAfter": { "inputPerMillion": 4.0, "cacheReadPerMillion": 0.2, "outputPerMillion": 20.0 }
+    },
+    {
+      "id": "gemini-3.6-3.8-flash",
+      "match": { "anyPrefix": ["gemini 3.6 flash", "gemini 3.7 flash", "gemini 3.8 flash"] },
+      "cutoff": "jan2027",
+      "priceBefore": { "inputPerMillion": 0.75, "cacheReadPerMillion": 0.075, "outputPerMillion": 3.75 },
+      "priceAfter": { "inputPerMillion": 1.5, "cacheReadPerMillion": 0.15, "outputPerMillion": 7.5 }
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "match": { "anyPrefix": ["gemini 3.5 flash lite"] },
+      "price": { "inputPerMillion": 0.3, "cacheReadPerMillion": 0.03, "outputPerMillion": 2.5 }
+    },
+    {
+      "id": "model-tier-flash-lite",
+      "match": { "anyPrefix": ["model tier flash lite"] },
+      "price": { "inputPerMillion": 0.3, "cacheReadPerMillion": 0.03, "outputPerMillion": 2.5 }
+    },
+    {
+      "id": "model-tier-flash",
+      "match": { "exactOrSpacePrefix": "model tier flash" },
+      "price": { "inputPerMillion": 0.5, "cacheReadPerMillion": 0.05, "outputPerMillion": 3.0 }
+    },
+    {
+      "id": "gemini-3.1-flash-lite",
+      "match": { "anyPrefix": ["gemini 3.1 flash lite"] },
+      "price": { "inputPerMillion": 0.25, "cacheReadPerMillion": 0.025, "outputPerMillion": 1.5 }
+    },
+    {
+      "id": "gemini-2.5-flash-lite",
+      "match": { "anyPrefix": ["gemini 2.5 flash lite"] },
+      "price": { "inputPerMillion": 0.1, "cacheReadPerMillion": 0.01, "outputPerMillion": 0.4 }
+    },
+    {
+      "id": "gemini-2.5-flash",
+      "match": { "anyPrefix": ["gemini 2.5 flash"] },
+      "price": { "inputPerMillion": 0.3, "cacheReadPerMillion": 0.03, "outputPerMillion": 2.5 }
+    },
+    {
+      "id": "gemini-2.0-flash",
+      "match": { "anyPrefix": ["gemini 2.0 flash"] },
+      "price": { "inputPerMillion": 0.1, "cacheReadPerMillion": 0.025, "outputPerMillion": 0.4 }
+    },
+    {
+      "id": "gemini-3-flash",
+      "match": { "anyPrefix": ["gemini 3"], "allTokens": ["flash"] },
+      "price": { "inputPerMillion": 0.5, "cacheReadPerMillion": 0.05, "outputPerMillion": 3.0 }
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "match": { "anyPrefix": ["gemini 2.5 pro"] },
+      "price": {
+        "inputPerMillion": 1.25,
+        "cacheReadPerMillion": 0.125,
+        "outputPerMillion": 10.0,
+        "longContextThreshold": 200000,
+        "longInputPerMillion": 2.5,
+        "longCacheReadPerMillion": 0.25,
+        "longOutputPerMillion": 15.0
+      }
+    },
+    {
+      "id": "gemini-3-pro",
+      "match": { "anyPrefix": ["gemini 3"], "allTokens": ["pro"] },
+      "price": {
+        "inputPerMillion": 2.0,
+        "cacheReadPerMillion": 0.2,
+        "outputPerMillion": 12.0,
+        "longContextThreshold": 200000,
+        "longInputPerMillion": 4.0,
+        "longCacheReadPerMillion": 0.4,
+        "longOutputPerMillion": 18.0
+      }
+    },
+    {
+      "id": "gemini-generic-flash-lite",
+      "match": { "allTokens": ["gemini"], "anyContains": ["flash lite"] },
+      "price": { "inputPerMillion": 0.25, "cacheReadPerMillion": 0.025, "outputPerMillion": 1.5 }
+    },
+    {
+      "id": "gemini-generic-flash",
+      "match": { "allTokens": ["gemini", "flash"] },
+      "price": { "inputPerMillion": 0.5, "cacheReadPerMillion": 0.05, "outputPerMillion": 3.0 }
+    },
+    {
+      "id": "gemini-generic-pro",
+      "match": { "allTokens": ["gemini", "pro"] },
+      "price": {
+        "inputPerMillion": 2.0,
+        "cacheReadPerMillion": 0.2,
+        "outputPerMillion": 12.0,
+        "longContextThreshold": 200000,
+        "longInputPerMillion": 4.0,
+        "longCacheReadPerMillion": 0.4,
+        "longOutputPerMillion": 18.0
+      }
+    },
+    {
+      "id": "claude-5.5-opus",
+      "match": { "allTokens": ["claude", "5.5", "opus"] },
+      "price": { "inputPerMillion": 4.0, "cacheReadPerMillion": 0.2, "outputPerMillion": 20.0 }
+    },
+    {
+      "id": "claude-5.5-sonnet",
+      "match": { "allTokens": ["claude", "5.5", "sonnet"] },
+      "price": { "inputPerMillion": 2.0, "cacheReadPerMillion": 0.1, "outputPerMillion": 10.0 }
+    },
+    {
+      "id": "claude-5.5-haiku",
+      "match": { "allTokens": ["claude", "5.5", "haiku"] },
+      "price": {
+        "inputPerMillion": 0.1,
+        "cacheReadPerMillion": 0.01,
+        "outputPerMillion": 0.5,
+        "longContextThreshold": 100000,
+        "longInputPerMillion": 0.5,
+        "longCacheReadPerMillion": 0.05,
+        "longOutputPerMillion": 2.5
+      }
+    },
+    {
+      "id": "claude-opus-legacy",
+      "match": { "allTokens": ["claude", "opus"], "anyToken": ["3", "3.0", "4", "4.0", "4.1"] },
+      "price": { "inputPerMillion": 15.0, "cacheReadPerMillion": 1.5, "outputPerMillion": 75.0 }
+    },
+    {
+      "id": "claude-opus-modern",
+      "match": { "allTokens": ["claude", "opus"] },
+      "price": { "inputPerMillion": 5.0, "cacheReadPerMillion": 0.5, "outputPerMillion": 25.0 }
+    },
+    {
+      "id": "claude-sonnet",
+      "match": { "allTokens": ["claude", "sonnet"] },
+      "price": { "inputPerMillion": 3.0, "cacheReadPerMillion": 0.3, "outputPerMillion": 15.0 }
+    },
+    {
+      "id": "claude-haiku-3x",
+      "match": { "allTokens": ["claude", "haiku"], "anyToken": ["3.5", "3", "3.0"] },
+      "price": { "inputPerMillion": 0.8, "cacheReadPerMillion": 0.08, "outputPerMillion": 4.0 }
+    },
+    {
+      "id": "claude-haiku-modern",
+      "match": { "allTokens": ["claude", "haiku"] },
+      "price": { "inputPerMillion": 1.0, "cacheReadPerMillion": 0.1, "outputPerMillion": 5.0 }
+    },
+    {
+      "id": "gpt-5.4-nano",
+      "match": { "anyPrefix": ["gpt 5.4 nano"] },
+      "price": { "inputPerMillion": 0.2, "cacheReadPerMillion": 0.02, "outputPerMillion": 1.25 }
+    },
+    {
+      "id": "gpt-5.4-mini",
+      "match": { "anyPrefix": ["gpt 5.4 mini"] },
+      "price": { "inputPerMillion": 0.75, "cacheReadPerMillion": 0.075, "outputPerMillion": 4.5 }
+    },
+    {
+      "id": "gpt-5.4",
+      "match": { "anyPrefix": ["gpt 5.4"] },
+      "price": {
+        "inputPerMillion": 2.5,
+        "cacheReadPerMillion": 0.25,
+        "outputPerMillion": 15.0,
+        "longContextThreshold": 272000,
+        "longInputPerMillion": 5.0,
+        "longCacheReadPerMillion": 0.5,
+        "longOutputPerMillion": 22.5
+      }
+    },
+    {
+      "id": "gpt-5-nano",
+      "match": { "anyPrefix": ["gpt 5 nano"] },
+      "price": { "inputPerMillion": 0.05, "cacheReadPerMillion": 0.005, "outputPerMillion": 0.4 }
+    },
+    {
+      "id": "gpt-5-mini",
+      "match": { "anyPrefix": ["gpt 5 mini"] },
+      "price": { "inputPerMillion": 0.25, "cacheReadPerMillion": 0.025, "outputPerMillion": 2.0 }
+    },
+    {
+      "id": "gpt-5",
+      "match": { "exactOrSpacePrefix": "gpt 5" },
+      "price": { "inputPerMillion": 1.25, "cacheReadPerMillion": 0.125, "outputPerMillion": 10.0 }
+    },
+    {
+      "id": "gpt-oss-120b",
+      "match": { "anyPrefix": ["gpt oss 120b"] },
+      "price": { "inputPerMillion": 0.15, "cacheReadPerMillion": 0.075, "outputPerMillion": 0.6 }
+    },
+    {
+      "id": "gpt-4.1-nano",
+      "match": { "anyPrefix": ["gpt 4.1 nano"] },
+      "price": { "inputPerMillion": 0.1, "cacheReadPerMillion": 0.025, "outputPerMillion": 0.4 }
+    },
+    {
+      "id": "gpt-4.1-mini",
+      "match": { "anyPrefix": ["gpt 4.1 mini"] },
+      "price": { "inputPerMillion": 0.4, "cacheReadPerMillion": 0.1, "outputPerMillion": 1.6 }
+    },
+    {
+      "id": "gpt-4.1",
+      "match": { "exactOrSpacePrefix": "gpt 4.1" },
+      "price": { "inputPerMillion": 2.0, "cacheReadPerMillion": 0.5, "outputPerMillion": 8.0 }
+    },
+    {
+      "id": "gpt-4o-mini",
+      "match": { "anyPrefix": ["gpt 4o mini"] },
+      "price": { "inputPerMillion": 0.15, "cacheReadPerMillion": 0.075, "outputPerMillion": 0.6 }
+    },
+    {
+      "id": "gpt-4o",
+      "match": { "exactOrSpacePrefix": "gpt 4o" },
+      "price": { "inputPerMillion": 2.5, "cacheReadPerMillion": 1.25, "outputPerMillion": 10.0 }
+    },
+    {
+      "id": "o3-pro",
+      "match": { "anyPrefix": ["o3 pro"] },
+      "price": { "inputPerMillion": 20.0, "cacheReadPerMillion": 5.0, "outputPerMillion": 80.0 }
+    },
+    {
+      "id": "o3-mini",
+      "match": { "anyPrefix": ["o3 mini"] },
+      "price": { "inputPerMillion": 1.1, "cacheReadPerMillion": 0.55, "outputPerMillion": 4.4 }
+    },
+    {
+      "id": "o3",
+      "match": { "exactOrSpacePrefix": "o3" },
+      "price": { "inputPerMillion": 2.0, "cacheReadPerMillion": 0.5, "outputPerMillion": 8.0 }
+    },
+    {
+      "id": "o4-mini",
+      "match": { "anyPrefix": ["o4 mini"] },
+      "price": { "inputPerMillion": 1.1, "cacheReadPerMillion": 0.275, "outputPerMillion": 4.4 }
+    }
+  ],
+  "parityCases": [
+    { "model": "gemini-4-neon-high", "at": "2026-11-30T00:00:00Z", "input": 3.0, "cacheRead": 0.15, "output": 15.0 },
+    { "model": "Gemini Neon (XHigh)", "at": "2026-12-19T00:00:00Z", "input": 3.0, "cacheRead": 0.15, "output": 15.0 },
+    { "model": "Orchestrator (Neon)", "at": "2026-11-30T00:00:00Z", "input": 3.0, "cacheRead": 0.15, "output": 15.0 },
+    { "model": "Orchestrator", "at": "2026-12-01T00:00:00Z", "unpriced": true },
+    { "model": "Gemini 4 Hydrogen (High)", "at": "2026-12-01T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "Gemini Hydrogen (High)", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "gemini-helium-xhigh", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "gemini-helium-high", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "Gemini Helium (XHigh)", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "gemini-4-helium", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "Orchestrator (Helium)", "at": "2026-12-19T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "Claude Opus 5.5 (High)", "at": "2026-12-01T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
+    { "model": "gemini-4-hydrogen-medium", "at": "2026-11-30T00:00:00Z", "input": 1.5, "cacheRead": 0.075, "output": 7.5 },
+    { "model": "gemini-4-carbon-high", "at": "2026-11-30T23:59:59Z", "input": 2.0, "cacheRead": 0.1, "output": 10.0 },
+    { "model": "gemini-4-carbon-high", "at": "2026-12-01T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
+    { "model": "Gemini Carbon (High)", "at": "2026-12-19T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
+    { "model": "gemini-4-argon-trial", "at": "2026-12-01T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
+    { "model": "gemini-3.6-flash", "at": "2026-12-31T23:59:59Z", "input": 0.75, "cacheRead": 0.075, "output": 3.75 },
+    { "model": "gemini-3.8-flash", "at": "2027-01-01T00:00:00Z", "input": 1.5, "cacheRead": 0.15, "output": 7.5 },
+    { "model": "MODEL_TIER_FLASH_LITE", "at": "2026-12-01T00:00:00Z", "input": 0.3, "cacheRead": 0.03, "output": 2.5 },
+    { "model": "MODEL_TIER_FLASH", "at": "2026-12-01T00:00:00Z", "input": 0.5, "cacheRead": 0.05, "output": 3.0 },
+    { "model": "gemini-2.5-pro", "at": "2026-11-30T00:00:00Z", "input": 1.25, "cacheRead": 0.125, "output": 10.0, "longContextThreshold": 200000, "longInput": 2.5, "longCacheRead": 0.25, "longOutput": 15.0 },
+    { "model": "gemini-3-pro", "at": "2026-11-30T00:00:00Z", "input": 2.0, "cacheRead": 0.2, "output": 12.0, "longContextThreshold": 200000, "longInput": 4.0, "longCacheRead": 0.4, "longOutput": 18.0 },
+    { "model": "claude-opus-5-5-high", "at": "2026-11-30T00:00:00Z", "input": 4.0, "cacheRead": 0.2, "output": 20.0 },
+    { "model": "claude-sonnet-5-5-medium", "at": "2026-11-30T00:00:00Z", "input": 2.0, "cacheRead": 0.1, "output": 10.0 },
+    { "model": "claude-haiku-5-5", "at": "2026-11-30T00:00:00Z", "input": 0.1, "cacheRead": 0.01, "output": 0.5, "longContextThreshold": 100000, "longInput": 0.5, "longCacheRead": 0.05, "longOutput": 2.5 },
+    { "model": "claude-opus-4-1", "at": "2026-11-30T00:00:00Z", "input": 15.0, "cacheRead": 1.5, "output": 75.0 },
+    { "model": "claude-opus-4-6", "at": "2026-11-30T00:00:00Z", "input": 5.0, "cacheRead": 0.5, "output": 25.0 },
+    { "model": "claude-sonnet-4-5", "at": "2026-11-30T00:00:00Z", "input": 3.0, "cacheRead": 0.3, "output": 15.0 },
+    { "model": "claude-3-5-haiku", "at": "2026-11-30T00:00:00Z", "input": 0.8, "cacheRead": 0.08, "output": 4.0 },
+    { "model": "claude-4-5-haiku", "at": "2026-11-30T00:00:00Z", "input": 1.0, "cacheRead": 0.1, "output": 5.0 },
+    { "model": "gpt-5.4", "at": "2026-11-30T00:00:00Z", "input": 2.5, "cacheRead": 0.25, "output": 15.0, "longContextThreshold": 272000, "longInput": 5.0, "longCacheRead": 0.5, "longOutput": 22.5 },
+    { "model": "gpt-5.4-mini", "at": "2026-11-30T00:00:00Z", "input": 0.75, "cacheRead": 0.075, "output": 4.5 },
+    { "model": "gpt-5.4-nano", "at": "2026-11-30T00:00:00Z", "input": 0.2, "cacheRead": 0.02, "output": 1.25 },
+    { "model": "gpt-5", "at": "2026-11-30T00:00:00Z", "input": 1.25, "cacheRead": 0.125, "output": 10.0 },
+    { "model": "gpt-5-mini", "at": "2026-11-30T00:00:00Z", "input": 0.25, "cacheRead": 0.025, "output": 2.0 },
+    { "model": "gpt-4.1", "at": "2026-11-30T00:00:00Z", "input": 2.0, "cacheRead": 0.5, "output": 8.0 },
+    { "model": "gpt-4.1-mini", "at": "2026-11-30T00:00:00Z", "input": 0.4, "cacheRead": 0.1, "output": 1.6 },
+    { "model": "o3-pro", "at": "2026-11-30T00:00:00Z", "input": 20.0, "cacheRead": 5.0, "output": 80.0 },
+    { "model": "o3-mini", "at": "2026-11-30T00:00:00Z", "input": 1.1, "cacheRead": 0.55, "output": 4.4 },
+    { "model": "o4-mini", "at": "2026-11-30T00:00:00Z", "input": 1.1, "cacheRead": 0.275, "output": 4.4 },
+    { "model": "experimental-mystery-9b", "at": "2026-11-30T00:00:00Z", "unpriced": true }
+  ]
+}

@@ -49,6 +49,7 @@ type AGViewState struct {
 	SnapshotMismatchEmail        string
 	HasMultipleAccounts          bool
 	LocalAccountFiltered         bool
+	RoutingReadEventKeys         map[string]bool
 }
 
 func agTranscriptSources(customBrain, customCLI string, externalEntries []core.AGExternalSourceEntry) []core.AGTranscriptSource {
@@ -144,6 +145,20 @@ func (s *Store) ensureAGLocked() {
 	if s.agRunningDetector == nil {
 		s.agRunningDetector = core.NewAGRunningAgentDetector()
 	}
+	if s.agCatalogUpdater == nil {
+		catPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			catPath = filepath.Join(s.dataDir, "usage-monitor-pricing-catalog-v1.json")
+		}
+		remoteEnabled := strings.TrimSpace(s.prefs.AGBrainDir) == ""
+		s.agCatalogUpdater = core.NewAGPricingCatalogUpdater(core.AGCatalogUpdaterOptions{
+			CachePath:            catPath,
+			RemoteRefreshEnabled: &remoteEnabled,
+		})
+		if remoteEnabled {
+			s.agCatalogUpdater.LoadCachedIfNewer(time.Now())
+		}
+	}
 	if s.prefs.AGRoutingAlertsEnabledAt <= 0 || math.IsNaN(s.prefs.AGRoutingAlertsEnabledAt) || math.IsInf(s.prefs.AGRoutingAlertsEnabledAt, 0) {
 		s.prefs.AGRoutingAlertsEnabledAt = float64(time.Now().Unix())
 		if s.prefsPath != "" {
@@ -179,6 +194,20 @@ func (s *Store) agViewStateLocked() AGViewState {
 	if s.agRunningDetector == nil {
 		s.agRunningDetector = core.NewAGRunningAgentDetector()
 	}
+	if s.agCatalogUpdater == nil {
+		catPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			catPath = filepath.Join(s.dataDir, "usage-monitor-pricing-catalog-v1.json")
+		}
+		remoteEnabled := strings.TrimSpace(s.prefs.AGBrainDir) == ""
+		s.agCatalogUpdater = core.NewAGPricingCatalogUpdater(core.AGCatalogUpdaterOptions{
+			CachePath:            catPath,
+			RemoteRefreshEnabled: &remoteEnabled,
+		})
+		if remoteEnabled {
+			s.agCatalogUpdater.LoadCachedIfNewer(time.Now())
+		}
+	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	cliDir := platform.AGCLIConfigDir(s.prefs.AGCLIConfigDir)
 	snapPath := filepath.Join(cliDir, "usage-monitor-snapshot.json")
@@ -207,6 +236,12 @@ func (s *Store) agViewStateLocked() AGViewState {
 		cp := *s.agManualInspection
 		cp.Candidates = append([]core.AGDiscoveredExternalSource(nil), cp.Candidates...)
 		manualInsp = &cp
+	}
+
+	prunedRead := core.PruneAGRoutingReadAt(s.pstate.AGRoutingReadAt, time.Now())
+	readKeySet := make(map[string]bool, len(prunedRead))
+	for k := range prunedRead {
+		readKeySet[k] = true
 	}
 
 	return AGViewState{
@@ -241,6 +276,7 @@ func (s *Store) agViewStateLocked() AGViewState {
 		SnapshotMismatchEmail:        s.agSnapshotMismatchEmail,
 		HasMultipleAccounts:          s.pstate.AGTimeline.HasMultipleAccounts(),
 		LocalAccountFiltered:         s.agLocalFiltered,
+		RoutingReadEventKeys:         readKeySet,
 	}
 }
 
@@ -337,6 +373,53 @@ func (s *Store) startAG() {
 	}
 	go s.runAGScheduler()
 	go s.startAGWatchers()
+	go s.startAGCatalogRefresh()
+}
+
+func (s *Store) startAGCatalogRefresh() {
+	s.mu.RLock()
+	ctx := s.ctx
+	customBrain := strings.TrimSpace(s.prefs.AGBrainDir)
+	s.mu.RUnlock()
+	if customBrain != "" || ctx == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+	}
+	s.RefreshAGPricingCatalogIfStale()
+}
+
+func (s *Store) RefreshAGPricingCatalogIfStale() {
+	s.mu.Lock()
+	s.ensureAGLocked()
+	updater := s.agCatalogUpdater
+	proxyURL := s.effectiveProxyLocked()
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Unlock()
+	if updater == nil {
+		return
+	}
+	activated, err := updater.RefreshIfStale(ctx, proxyURL, time.Now())
+	if err == nil && activated {
+		s.RefreshAntigravityLocal()
+	}
+}
+
+func (s *Store) MarkAGRoutingEventsRead(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.pstate.AGRoutingReadAt = core.MarkAGRoutingEventsRead(s.pstate.AGRoutingReadAt, keys, time.Now())
+	s.savePersistedStateLocked()
+	s.mu.Unlock()
+	s.notify()
 }
 
 func (s *Store) scanAGExternalSourcesSilently() {
@@ -391,6 +474,7 @@ func (s *Store) runAGScheduler() {
 			return
 		case <-time.After(time.Duration(sec) * time.Second):
 			s.RefreshAntigravity(false)
+			go s.RefreshAGPricingCatalogIfStale()
 		}
 	}
 }
@@ -408,6 +492,20 @@ func (s *Store) startAGWatchers() {
 	s.agWatchCancel = wcancel
 	if s.agRunningDetector == nil {
 		s.agRunningDetector = core.NewAGRunningAgentDetector()
+	}
+	if s.agCatalogUpdater == nil {
+		catPath := ""
+		if strings.TrimSpace(s.dataDir) != "" {
+			catPath = filepath.Join(s.dataDir, "usage-monitor-pricing-catalog-v1.json")
+		}
+		remoteEnabled := strings.TrimSpace(s.prefs.AGBrainDir) == ""
+		s.agCatalogUpdater = core.NewAGPricingCatalogUpdater(core.AGCatalogUpdaterOptions{
+			CachePath:            catPath,
+			RemoteRefreshEnabled: &remoteEnabled,
+		})
+		if remoteEnabled {
+			s.agCatalogUpdater.LoadCachedIfNewer(time.Now())
+		}
 	}
 	brainDir := platform.AGBrainDir(s.prefs.AGBrainDir)
 	cliDir := platform.AGCLIConfigDir(s.prefs.AGCLIConfigDir)
@@ -620,12 +718,8 @@ func (s *Store) computeAGReports(
 	}
 
 	runningAgents = detectAGRunningAgentsFromProcs(detector, procs, customBrain, customCLI, enabledExternal, now)
-	convTitles := make(map[string]string, runningAgents.TotalCount())
-	for _, a := range runningAgents.AllAgents() {
-		if a.ID != "" && strings.TrimSpace(a.Title) != "" {
-			convTitles[a.ID] = a.Title
-		}
-	}
+	deskDBPaths := platform.AGDesktopSummaryDBPaths(customBrain)
+	cliDBPath := platform.AGCLISummaryDBPath(customCLI)
 
 	var extDBPaths []string
 	if strings.TrimSpace(customBrain) == "" {
@@ -633,14 +727,27 @@ func (s *Store) computeAGReports(
 			extDBPaths = append(extDBPaths, e.SummaryDBPath())
 		}
 	}
+	convTitles := map[string]string{}
+	if detector != nil {
+		convTitles = detector.LoadKnownTitles(deskDBPaths, cliDBPath, extDBPaths)
+	}
+	for _, a := range runningAgents.AllAgents() {
+		if a.ID != "" && strings.TrimSpace(a.Title) != "" && convTitles[a.ID] == "" {
+			convTitles[a.ID] = a.Title
+		}
+	}
+
+	activeCatalog := core.DefaultAGCatalogRegistry.Current()
+	scan := idx.RefreshDetailedWithCatalog(activeCatalog)
+	toolActivity := idx.ToolActivitySnapshot(now)
+	evidenceByConv, evRev := idx.TelemetryEvidenceSnapshot()
+	switchSigs := idx.TurnSwitchSignalsSnapshot()
+
 	var rawTopoRows []core.AGRawTopologyRow
 	if detector != nil {
-		rawTopoRows = detector.LoadTopologyRows(
-			platform.AGDesktopSummaryDBPaths(customBrain),
-			platform.AGCLISummaryDBPath(customCLI),
-			extDBPaths,
-		)
+		rawTopoRows = detector.LoadTopologyRows(deskDBPaths, cliDBPath, extDBPaths)
 	}
+	rawTopoRows = core.MergeAGDerivedParentRows(rawTopoRows, idx.DerivedParentSnapshot())
 	var persistedTopo map[string]core.AGPersistedTopologyEntry
 	if topoStore != nil {
 		persistedTopo = topoStore.Snapshot()
@@ -652,11 +759,6 @@ func (s *Store) computeAGReports(
 	} else {
 		topology, _ = core.ResolveMergedAGTopology(rawTopoRows, swarmIDs, nil)
 	}
-
-	scan := idx.RefreshDetailed()
-	toolActivity := idx.ToolActivitySnapshot(now)
-	evidenceByConv, evRev := idx.TelemetryEvidenceSnapshot()
-	switchSigs := idx.TurnSwitchSignalsSnapshot()
 
 	localExec := idx.ExecutionState(now)
 	execState = core.EvaluateAGExecution(localExec, official, now)
@@ -689,9 +791,10 @@ func (s *Store) computeAGReports(
 			EvidenceRevision:       evRev,
 			ConversationTitles:     convTitles,
 			IncludeRoutingAnalysis: true,
+			Catalog:                activeCatalog,
 		},
 	)
-	sessionActivities = core.BuildAGSessionActivities(filteredRecs, topology, toolActivity, local.SessionRoutingHealth, now)
+	sessionActivities = core.BuildAGSessionActivitiesWithCatalog(filteredRecs, topology, toolActivity, local.SessionRoutingHealth, now, activeCatalog)
 
 	if len(filteredCalRecs) == len(filteredRecs) {
 		calWeekGeminiCost = local.Week.GeminiCostUSD

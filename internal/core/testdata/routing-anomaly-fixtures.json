@@ -10,6 +10,46 @@
       "tierGroup": "gemini"
     },
     {
+      "input": "Gemini Neon (XHigh)",
+      "family": "gemini-4-neon",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Gemini Helium (XHigh)",
+      "family": "gemini-4-helium",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-helium-xhigh",
+      "family": "gemini-4-helium",
+      "effort": "xhigh",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "gemini-4-helium",
+      "family": "gemini-4-helium",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": false,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
+      "input": "Orchestrator (Helium)",
+      "family": "gemini-4-helium",
+      "effort": "unspecified",
+      "isOrchestratorWrapper": true,
+      "isReasoningModel": true,
+      "tierGroup": "gemini"
+    },
+    {
       "input": "gemini-4-neon",
       "family": "gemini-4-neon",
       "effort": "unspecified",
@@ -120,6 +160,9 @@
     { "from": "Gemini 4 Neon (High)", "to": "Gemini 4 Neon (XHigh)", "expected": -1 },
     { "from": "Gemini 4 Neon (XHigh)", "to": "gemini-4-neon", "expected": 0 },
     { "from": "Gemini 4 Hydrogen (High)", "to": "Gemini 3.8 Flash", "expected": 1 },
+    { "from": "Gemini 4 Carbon (High)", "to": "Gemini Helium (XHigh)", "expected": 1 },
+    { "from": "Gemini Helium (XHigh)", "to": "Gemini 4 Hydrogen (High)", "expected": 1 },
+    { "from": "Gemini Helium (XHigh)", "to": "Gemini 3.8 Flash", "expected": 1 },
     { "from": "Claude Opus 5.5 (High)", "to": "Gemini 4 Neon (XHigh)", "expected": 0 },
     { "from": "Claude Opus 5.5 (High)", "to": "Claude Sonnet 4.6 (Thinking)", "expected": 1 }
   ],
@@ -142,6 +185,16 @@
       "usageModelEnum": 1535,
       "rawModelId": "gemini-4-neon",
       "displayModelName": "Gemini 4 Neon (XHigh)",
+      "expectConflict": false
+    },
+    {
+      "name": "Helium enum 1559 with gemini-4-helium rawModelId and Gemini Helium (XHigh) -> no conflict",
+      "nominalModel": "gemini-helium-xhigh",
+      "matchConfidence": "exact_unique",
+      "chatModelEnum": 1559,
+      "usageModelEnum": 1559,
+      "rawModelId": "gemini-4-helium",
+      "displayModelName": "Gemini Helium (XHigh)",
       "expectConflict": false
     },
     {
@@ -576,6 +629,48 @@
       "expectHardCount": 0,
       "expectSuspectedCount": 0,
       "expectSwitchCount": 2
+    },
+    {
+      "name": "short streamingMs (< 1000ms) suppresses TPS-only telemetry_drift false alarm",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 4900, "streamingMs": 999, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 4950, "streamingMs": 999, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 4900, "streamingMs": 999, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "ok",
+      "expectKinds": [],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 0,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "streamingMs == 1000ms still triggers TPS-only telemetry_drift with normal TTFT",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 4900, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 4950, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 4900, "streamingMs": 1000, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "suspected",
+      "expectKinds": ["telemetry_drift"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 1,
+      "expectSwitchCount": 0
+    },
+    {
+      "name": "short streamingMs (< 1000ms) keeps drift chain intact when ttftDropped confirms drift",
+      "baselineCount": 25,
+      "turns": [
+        { "offsetSec": 0, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 48000, "output": 360, "thinking": 25, "ttftMs": 1500, "streamingMs": 500, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 30, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 50000, "output": 360, "thinking": 28, "ttftMs": 1600, "streamingMs": 500, "thinkingState": "positive", "matchConfidence": "exact_unique" },
+        { "offsetSec": 60, "model": "gemini-4-neon-xhigh", "input": 2000, "cache": 52000, "output": 360, "thinking": 26, "ttftMs": 1550, "streamingMs": 500, "thinkingState": "positive", "matchConfidence": "exact_unique" }
+      ],
+      "expectStatus": "suspected",
+      "expectKinds": ["telemetry_drift"],
+      "expectHardCount": 0,
+      "expectSuspectedCount": 1,
+      "expectSwitchCount": 0
     }
   ]
 }

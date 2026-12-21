@@ -25,6 +25,8 @@ type ClaudeTask struct {
 	Bytes               uint64
 	IsolatedDataRoot    string
 	IsolatedSourceLabel string
+	CallerLabel         string
+	IsHeadless          bool
 }
 
 type procEntry struct {
@@ -265,8 +267,10 @@ func ListAntigravityProcesses() []ClaudeTask {
 	selfPID := uint32(os.Getpid())
 	selfTree := collectDescendantPIDs([]uint32{selfPID}, entries)
 	alivePIDs := make(map[uint32]bool, len(entries))
+	entryByPID := make(map[uint32]procEntry, len(entries))
 	for _, e := range entries {
 		alivePIDs[e.pid] = true
+		entryByPID[e.pid] = e
 	}
 
 	var tasks []ClaudeTask
@@ -316,6 +320,25 @@ func ListAntigravityProcesses() []ClaudeTask {
 				isoRoot = disc.RootPath
 				isoLabel = disc.Label
 			}
+			var ancestors []core.AGAncestorProcess
+			curPPID := e.ppid
+			seenAnc := map[uint32]bool{pid: true}
+			for hop := 0; hop < 8 && curPPID != 0 && !seenAnc[curPPID]; hop++ {
+				seenAnc[curPPID] = true
+				anc, ok := entryByPID[curPPID]
+				if !ok {
+					break
+				}
+				ancArgs := splitWin32CommandLine(processCommandLine(anc.pid))
+				ancImg := processImagePath(anc.pid)
+				ancestors = append(ancestors, core.AGAncestorProcess{
+					ExecutablePath: ancImg,
+					ExeName:        anc.exe,
+					Arguments:      ancArgs,
+				})
+				curPPID = anc.ppid
+			}
+			runnerClass := core.ClassifyAGCLIRunner(argv, ancestors)
 			tasks = append(tasks, ClaudeTask{
 				PID:                 pid,
 				PIDs:                []uint32{pid},
@@ -326,6 +349,8 @@ func ListAntigravityProcesses() []ClaudeTask {
 				Bytes:               processMemory(pid),
 				IsolatedDataRoot:    isoRoot,
 				IsolatedSourceLabel: isoLabel,
+				CallerLabel:         runnerClass.CallerLabel,
+				IsHeadless:          runnerClass.IsHeadless,
 			})
 		}
 	}

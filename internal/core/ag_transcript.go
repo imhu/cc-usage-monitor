@@ -364,6 +364,8 @@ type agFileCursor struct {
 	evidenceByKey    map[AGTurnEvidenceKey]AGTurnTelemetryEvidence
 	lastEnrichedCnt  int
 	lastEnrichedSig  string
+	catalogGen       uint64
+	derivedParentID  string
 }
 
 type agTimingCacheEntry struct {
@@ -377,6 +379,7 @@ type agTimingCacheEntry struct {
 type agGenMetadataCacheEntry struct {
 	dbSignature         string
 	rows                []AGConversationGenMetadataRow
+	derivedParentID     string
 	consecutiveFailures int
 }
 
@@ -703,6 +706,13 @@ func (idx *AGTranscriptIndex) Refresh() (records []AGTranscriptRecord, conversat
 }
 
 func (idx *AGTranscriptIndex) RefreshDetailed() AGTranscriptRefreshOutcome {
+	return idx.RefreshDetailedWithCatalog(DefaultAGCatalogRegistry.Current())
+}
+
+func (idx *AGTranscriptIndex) RefreshDetailedWithCatalog(cat *AGCompiledCatalog) AGTranscriptRefreshOutcome {
+	if cat == nil {
+		cat = DefaultAGCatalogRegistry.Current()
+	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -875,21 +885,36 @@ func (idx *AGTranscriptIndex) RefreshDetailed() AGTranscriptRefreshOutcome {
 			enriched := cur.records
 			genKey := fmt.Sprintf("%d:%s", srcIdx, name)
 			activeGenKeys[genKey] = true
-			genRows, genSig := idx.genMetadataWithSigLocked(genKey, src.ConversationsDir, name)
+			genRows, derivedParentID, genSig := idx.genMetadataWithSigLocked(genKey, src.ConversationsDir, name)
+			cur.derivedParentID = derivedParentID
+			catalogChanged := cur.catalogGen != cat.Generation
 			if len(genRows) > 0 {
 				var newEv map[AGTurnEvidenceKey]AGTurnTelemetryEvidence
-				enriched, _, newEv = EnrichAGTranscriptRecordsWithEvidence(cur.records, cur.nominalModels, genRows, agDefaultMatchLookahead, true)
-				if !agEvidenceEqual(cur.evidenceByKey, newEv) {
+				enriched, _, newEv = EnrichAGTranscriptRecordsWithEvidenceAndCatalog(cur.records, cur.nominalModels, genRows, agDefaultMatchLookahead, true, cat)
+				modelChanged := false
+				if catalogChanged && len(enriched) == len(cur.records) {
+					for i := range enriched {
+						if enriched[i].Model != cur.records[i].Model {
+							modelChanged = true
+							break
+						}
+					}
+				}
+				if modelChanged || !agEvidenceEqual(cur.evidenceByKey, newEv) {
 					cur.evidenceByKey = newEv
 					idx.evidenceRevision++
 				}
 				cur.lastEnrichedCnt = len(cur.records)
 				cur.lastEnrichedSig = genSig
-			} else if len(cur.evidenceByKey) > 0 {
-				cur.evidenceByKey = nil
-				cur.lastEnrichedCnt = len(cur.records)
-				cur.lastEnrichedSig = genSig
-				idx.evidenceRevision++
+				cur.catalogGen = cat.Generation
+			} else {
+				if len(cur.evidenceByKey) > 0 {
+					cur.evidenceByKey = nil
+					cur.lastEnrichedCnt = len(cur.records)
+					cur.lastEnrichedSig = genSig
+					idx.evidenceRevision++
+				}
+				cur.catalogGen = cat.Generation
 			}
 
 			if existing, seen := chosen[name]; !seen || shouldPreferAGRecords(enriched, existing.baseRecords) {
@@ -989,44 +1014,69 @@ func (idx *AGTranscriptIndex) RefreshDetailed() AGTranscriptRefreshOutcome {
 	}
 }
 
-func (idx *AGTranscriptIndex) genMetadataWithSigLocked(cacheKey, convDir, convID string) ([]AGConversationGenMetadataRow, string) {
+func (idx *AGTranscriptIndex) DerivedParentSnapshot() map[string]string {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	byConv := map[string]*agFileCursor{}
+	for _, cur := range idx.cursors {
+		if len(cur.records) == 0 || cur.conversationID == "" {
+			continue
+		}
+		if existing, ok := byConv[cur.conversationID]; !ok || shouldPreferAGRecords(cur.records, existing.records) {
+			byConv[cur.conversationID] = cur
+		}
+	}
+	out := make(map[string]string)
+	for cid, cur := range byConv {
+		if cur.derivedParentID != "" {
+			out[cid] = cur.derivedParentID
+		}
+	}
+	return out
+}
+
+func (idx *AGTranscriptIndex) genMetadataWithSigLocked(cacheKey, convDir, convID string) ([]AGConversationGenMetadataRow, string, string) {
 	if convDir == "" || !isValidAGConversationID(convID) {
-		return nil, ""
+		return nil, "", ""
 	}
 	dbPath := filepath.Join(convDir, convID+".db")
 	sig, _, ok := agConversationDBSignature(dbPath)
 	if !ok {
 		delete(idx.genCache, cacheKey)
-		return nil, ""
+		return nil, "", ""
 	}
 	cached := idx.genCache[cacheKey]
 	if cached != nil && cached.dbSignature == sig {
 		if cached.consecutiveFailures >= 3 || len(cached.rows) > 0 || cached.consecutiveFailures == 0 {
-			return cached.rows, cached.dbSignature
+			return cached.rows, cached.derivedParentID, cached.dbSignature
 		}
 	}
 
-	rows, readSig, transientErr := ReadAGConversationGenMetadata(dbPath)
+	rows, derivedParentID, readSig, transientErr := ReadAGConversationGenMetadataWithParent(dbPath, convID)
 	if transientErr {
 		fails := 1
 		var prevRows []AGConversationGenMetadataRow
+		var prevParent string
 		if cached != nil && cached.dbSignature == readSig {
 			fails = cached.consecutiveFailures + 1
 			prevRows = cached.rows
+			prevParent = cached.derivedParentID
 		}
 		idx.genCache[cacheKey] = &agGenMetadataCacheEntry{
 			dbSignature:         readSig,
 			rows:                prevRows,
+			derivedParentID:     prevParent,
 			consecutiveFailures: fails,
 		}
-		return prevRows, readSig
+		return prevRows, prevParent, readSig
 	}
 	idx.genCache[cacheKey] = &agGenMetadataCacheEntry{
 		dbSignature:         readSig,
 		rows:                rows,
+		derivedParentID:     derivedParentID,
 		consecutiveFailures: 0,
 	}
-	return rows, readSig
+	return rows, derivedParentID, readSig
 }
 
 var (
